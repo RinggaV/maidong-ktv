@@ -432,7 +432,32 @@ $BT/apksigner verify 目标名.apk
      「下载失败」。
   8. 现场排查看这几行：`CACHE 清理 ...`（谁被删/剩多少）、`CACHE 启动清理残留`、
      `DB-RECOVER ...`、`MUSE-DB install OK ... mode=gz|stream dropOld=...`、
-     `DL-NO-SPACE` / `DL-NO-SPACE-DECRYPT`、`HEALTH ... cache=N首/XMB reserve=...`。
+     `SLIM-LIB ...`、`DL-NO-SPACE` / `DL-NO-SPACE-DECRYPT`、
+     `HEALTH ... cache=N首/XMB reserve=...`。
+
+### 精简曲库（slim library，2026-12-04 起）
+
+官方 muse.db 解压后 **988MB**，其中 **77% 是索引**（51 个）。实测构成：
+
+| 部分 | 体积 | 备注 |
+|---|---|---|
+| 表数据 | 226MB | songs 138MB / 71.1万行；relations 64MB / 78.7万行 |
+| 索引 | 763MB | `disk_id` 系列 282MB（App 不查）、`name_trim` 系列 106MB（`LIKE '%x%'` 用不上）、其余为重复的复合排序索引 |
+
+所以 CI 会把它瘦身成 **374MB（gzip 142MB）**，App 优先下载这个，失败回落官方同步：
+
+- 生成脚本：`tools/slim_library.py`（登录 → 下载官方 420MB → 解压 → 只保留 10 个必要索引重建 → VACUUM → gzip）
+- 工作流：`.github/workflows/library-slim.yml`（**每天 03:30 北京时间**检查一次；官方 `date`/`md5` 没变就跳过，不重复传 142MB）
+- 产物：Release **`library`** 里的 `muse-slim.db.gz` + `library.json`
+- ⚠️ **`library` 必须是 prerelease**：App 的更新检查读 `releases/latest`（取最新非预发布），
+  一旦它变成正式 Release 就会顶掉 App 更新通道。
+- ⚠️ 改 `KEEP_INDEXES` 前必须用 `EXPLAIN QUERY PLAN` 对照 `MuseDatabase` 的每条 SQL，
+  不能出现新增的 SCAN；改完要跑一次 `library-slim` 验证行数一致。
+- App 侧：`SlimLibrary.kt`（断点续传 + 多镜像 + 边下边解压），
+  `DatabaseBootstrapper.fetchRemoteVersion()` 优先读镜像的 `version`（= 官方 `date`），
+  取不到再回落 `MuseDbSync`。两者写同一个 `db_version.txt`，30 天时效逻辑不变。
+- 国内加速：`SlimLibrary.MIRRORS` 第一项是 GitHub；把 `library.json` + `muse-slim.db.gz`
+  放到自己的服务器/Gitea 后，把地址插到数组**前面**即可（可多个，按顺序试）。
 - **⚠️ 主线程禁止网络 I/O**：`SongApiClient.getSongDownloadUrl` 的主线程分支只允许走
   本地 DB 兜底（`fetchFromDb`）。1.4.7 曾在该分支先调 `resolveNatively()` ——
   原生兜底最多 7 个源 × 8 秒超时，一旦有主线程调用者就会**卡死 UI 到 ANR**。

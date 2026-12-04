@@ -59,8 +59,15 @@ object DatabaseBootstrapper {
         return "$days 天后同步"
     }
 
-    /** 远端曲库版本（官方 Muse）；失败返回 null。 */
-    fun fetchRemoteVersion(): String? = MuseDbSync.fetchVersion()
+    /**
+     * 远端曲库版本。
+     *
+     * 优先问**精简库镜像**（GitHub Release `library`，142MB vs 官方 420MB），
+     * 取不到再问官方 mls-api —— 镜像只是分发加速，版本号与官方 `date` 完全一致。
+     */
+    fun fetchRemoteVersion(): String? =
+        runCatching { SlimLibrary.fetchDescriptor()?.version }.getOrNull()
+            ?: MuseDbSync.fetchVersion()
 
     fun getLocalDbVersion(): String? = runCatching {
         versionFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
@@ -83,6 +90,8 @@ object DatabaseBootstrapper {
         val tmp = File(dir, "${db.name}.download")
         val backup = File(dir, "${db.name}.backup")
         val gz = File(dir, "${db.name}.gz.download")
+        // 精简库镜像路径的断点文件（muse.db-slim.gz.download），失败/中断后同样要清掉
+        val slimGz = File(dir, "${db.name}-slim.gz.download")
         var note = "clean"
         if (!db.exists() && backup.exists()) {
             note = if (backup.renameTo(db)) "restored-backup" else "restore-failed"
@@ -90,7 +99,7 @@ object DatabaseBootstrapper {
         }
         if (db.exists()) {
             var freed = 0L
-            listOf(backup, tmp, gz).forEach { file ->
+            listOf(backup, tmp, gz, slimGz).forEach { file ->
                 if (!file.exists()) return@forEach
                 val size = file.length()
                 if (runCatching { file.delete() }.getOrDefault(false)) freed += size
@@ -103,11 +112,27 @@ object DatabaseBootstrapper {
         return note
     }
 
-    /** 下载曲库：仅官方 Muse 同步源；成功后记录同步时间(重置 30 天时效)。 */
+    /**
+     * 下载曲库：**优先精简库镜像，失败回落官方同步**。
+     *
+     * 镜像体积 142MB（解压 374MB），官方 420MB（解压 988MB）—— 对低存储/慢网络设备差别很大。
+     * 两者写同一个 `db_version.txt`（官方 date），所以 30 天时效与强制更新逻辑不受影响。
+     */
     fun download(onProgress: (Int, String?) -> Unit): Result<File> {
         return runCatching {
-            val file = MuseDbSync.download(onProgress)
-            // MuseDbSync 内部已保存版本文件；这里记录同步时间作为时效起点。
+            val slim = runCatching { SlimLibrary.fetchDescriptor() }.getOrNull()
+            val file = if (slim != null) {
+                runCatching { SlimLibrary.install(slim, onProgress) }.getOrElse { error ->
+                    MiliLog.warn(
+                        "SLIM-LIB 安装失败，回落官方同步：" +
+                            "${error.javaClass.simpleName}: ${error.message}",
+                    )
+                    MuseDbSync.download(onProgress)
+                }
+            } else {
+                MuseDbSync.download(onProgress)
+            }
+            // MuseDbSync / SlimLibrary 内部都会写版本文件；这里记录同步时间作为 30 天时效起点。
             markSynced()
             MiliLog.info("DB-SYNC download OK: ${file.absolutePath} size=${formatSize(file.length())}")
             file

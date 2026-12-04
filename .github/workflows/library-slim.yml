@@ -1,0 +1,124 @@
+# 精简曲库：把官方 muse.db（988MB / 51 个索引）瘦身成 374MB（gzip 142MB），
+# 挂到 Release 的**固定预发布标签 `library`**，供 App 优先下载。
+#
+# 为什么用预发布（prerelease）而不是正式 Release：
+#   App 的「检查更新」读的是 `releases/latest`，而 latest 会挑**最新创建的非预发布 Release**。
+#   `library` 一旦成为正式 Release 就会顶掉 App 更新通道 → 必须 --prerelease。
+#   预发布同样可以通过 `releases/download/library/<file>` 直链下载。
+#
+# 产物只有两个（**不产生 artifact、不产生 draft**）：
+#   muse-slim.db.gz   142MB
+#   library.json      {version, md5, size, dbSize, builtAt}
+#
+# 官方曲库随新歌录入会更新（sqlite/sync 的 `date`/`md5` 变化）：
+#   定时任务每天跑一次，版本没变就直接跳过，不重复上传 142MB。
+name: Library (slim)
+
+on:
+  schedule:
+    # UTC 19:30 = 北京时间 03:30（夜里跑，避开白天的带宽高峰）
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制重建（即使官方版本没变）'
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+        default: 'no'
+
+concurrency:
+  group: library-slim
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: instabox-medium
+    timeout-minutes: 110
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sqlite3, sys
+          print("[env] python", sys.version.split()[0], "sqlite", sqlite3.sqlite_version)
+          con = sqlite3.connect(":memory:")
+          con.execute("CREATE TABLE t(a)")
+          con.close()
+          PY
+          command -v gzip >/dev/null && echo "[env] gzip ok"
+          command -v openssl >/dev/null && echo "[env] openssl ok"
+          df -h . | tail -1
+
+      # 官方压缩包 420MB + 解压 988MB + 瘦身库 374MB + gz 142MB ≈ 1.9GB，留足余量
+      - name: Build slim library
+        run: |
+          set -euo pipefail
+          python3 tools/slim_library.py --out dist
+          echo "--- dist ---"
+          ls -l dist
+          cat dist/library.json
+
+      - name: Compare with published version
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || 'no' }}
+        run: |
+          set -euo pipefail
+          LOCAL_VER=$(python3 -c "import json;print(json.load(open('dist/library.json'))['version'])")
+          REMOTE_VER=""
+          if gh release view library --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/library/library.json"
+            REMOTE_VER=$(curl -fsSL --max-time 30 "$URL" | python3 -c "import json,sys;print(json.load(sys.stdin).get('version',''))" || true)
+          fi
+          echo "local=$LOCAL_VER remote=${REMOTE_VER:-<none>} force=$FORCE"
+          if [ "$LOCAL_VER" = "$REMOTE_VER" ] && [ "$FORCE" != "yes" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "[skip] 官方版本未变，不重建上传"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to Release (library)
+        if: steps.cmp.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=$(python3 -c "import json;print(json.load(open('dist/library.json'))['version'])")
+          MD5=$(python3 -c "import json;print(json.load(open('dist/library.json'))['md5'])")
+          MB=$(python3 -c "import json;d=json.load(open('dist/library.json'));print(d['size']//1048576)")
+          DBMB=$(python3 -c "import json;d=json.load(open('dist/library.json'));print(d['dbSize']//1048576)")
+
+          cat > "$RUNNER_TEMP/library-notes.md" <<EOF
+          精简曲库（由官方 muse.db 自动瘦身生成）
+
+          - 官方版本：\`$VER\`
+          - 压缩包：${MB}MB（官方约 420MB）
+          - 解压后：${DBMB}MB（官方约 988MB）
+          - MD5：\`$MD5\`
+
+          App 会优先从这里下载；下载失败会自动回落官方同步，不影响使用。
+          EOF
+
+          # 注意 --prerelease：不能让它成为 releases/latest，否则会顶掉 App 更新通道
+          if ! gh release view library --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create library --repo "$GITHUB_REPOSITORY" \
+              --prerelease --title "曲库（精简版）" \
+              --notes-file "$RUNNER_TEMP/library-notes.md"
+          else
+            gh release edit library --repo "$GITHUB_REPOSITORY" \
+              --title "曲库（精简版）" --notes-file "$RUNNER_TEMP/library-notes.md"
+          fi
+          gh release upload library --repo "$GITHUB_REPOSITORY" \
+            dist/muse-slim.db.gz dist/library.json --clobber
+          gh release view library --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease,assets \
+            --jq '"\(.tagName) prerelease=\(.isPrerelease) " + ([.assets[] | "\(.name)=\(.size)"] | join(" "))'
