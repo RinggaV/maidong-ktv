@@ -229,6 +229,24 @@ $BT/apksigner verify 目标名.apk
 - ⚠️ 未配 `KEYSTORE_BASE64` 时**不要**发版本化 Release（`publish=release`）：
   会把一个签名不符、装不上的包推进 App 内更新通道。
 
+#### 签名密钥变更（2026-12-04，重要）
+
+原密钥（Linux 构建机 `/home/zijun/dsh_data/maidongktv/ktv_keystore.jks`）在本机不可得，
+已**重新生成**一把并启用：
+
+| 项 | 值 |
+|---|---|
+| 主副本 | `~/.workbuddy/secrets/maidong-ktv/ktv_keystore.jks`（Windows） |
+| 备份 | `E:\code\maidong-ktv-signing\ktv_keystore.jks`（同 sha256，另一块盘） |
+| 别名 / 密码 | `ktv` / `123456`（与 `app/build.gradle` 默认值一致） |
+| 证书 DN | `CN=MaidongKTV, OU=Android, O=Maidong, L=Shenzhen, ST=Guangdong, C=CN` |
+| SHA-256 | `E7:B0:A6:64:89:5E:DC:FA:AD:99:F8:59:3E:A9:94:7C:FA:8E:8E:0A:A7:B2:95:3B:92:6D:D7:45:5D:6A:1F:63` |
+| 有效期 | 30 年（10950 天） |
+
+⚠️ **签名与 ≤1.5.10 的正式包不同**：老设备必须**卸载旧版再装**，不能覆盖升级。
+⚠️ 这是唯一能签署后续更新的私钥，**必须再备份到密码管理器/网盘**；丢了等于永远失去升级能力。
+⚠️ 若日后找回旧 keystore，只需把 `KEYSTORE_BASE64` 换回旧文件即可恢复旧签名体系（无需改代码）。
+
 ### 版本号
 
 - `app/build.gradle`：`versionName "1.5.1"` / `versionCode 33`（18~21 被本机临时诊断包占用过）
