@@ -473,6 +473,30 @@ $BT/apksigner verify 目标名.apk
   实测 53 秒（无匹配也要全表扫）。曲库已补 `ssr_song`，但**搜索本身仍慢**，
   待改为「两条各自走索引的查询 + 内存归并」（见 1.6.8 计划）。
 
+### 歌曲缓存策略（2026-12-05 起：24h TTL + 自动上限）
+
+`SongCacheGuard.enforcePolicy()` 是唯一入口，按顺序执行三步，每步都遵守硬约束
+（受保护文件不删 / 15 分钟内落盘不删 / 保底 `MIN_KEEP_SONGS=8` 首）：
+
+| 步骤 | 规则 | 数值 |
+|---|---|---|
+| 1. 过期 | 最后一次播放后未再唱 | **24 小时**（`playLocalFile()` 每次播放刷新 `lastModified`） |
+| 2. 上限 | 缓存总量超过容量上限 | `总存储 × 20%`，夹在 **512MB ~ 4GB**（`cacheCapBytes()`，StatFs） |
+| 3. 预留 | 可用低于预留线 | 原有 `enforceReserve` 逻辑不变 |
+
+调用时机：启动（**已点队列恢复之后 15s**，避免竞态误删待播歌曲）、每张歌下载完成、
+每小时定时（`cacheMaintainer`）。设置 → 数据设置 → 「歌曲缓存」可手动触发并看用量。
+
+⚠️ 用户明确要求「缓存时间尽可能短（1 天）+ 在自动上限内」——不要把 TTL 调长；
+常唱的歌因 `lastModified` 被刷新，天然不会过期。
+
+### 下载提速与队列预热（2026-12-05 起）
+
+- `SongOkDownloadManager.CONNECTION_COUNT = 3`：每首歌 3 条 Range 并行（OkDownload
+  多连接），高 RTT 链路（门店实测 140ms+）下吞吐 2~3 倍；源站不支持 Range 时自动退单连接。
+- `prefetchNextQueuedSong()`：当前歌开播后预拉已点队列里下一首未落盘的歌，
+  兜住「重启恢复的队列 / 被淘汰的排队歌」两种场景。
+
 ### App 内更新（update.json + 国内镜像，2026-12-04 起）
 
 旧实现直连 `api.github.com/.../releases/latest`：国内常常超时/限流（未认证 60 次/小时/IP），

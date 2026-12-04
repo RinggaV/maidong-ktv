@@ -23,6 +23,15 @@ object SongOkDownloadManager {
     private const val MAX_RETRY_COUNT = 3
     private const val STALL_TIMEOUT_MS = 25_000L
 
+    /**
+     * 每首歌的**并行连接数**。
+     *
+     * 门店链路到 CDN 的 RTT 高（实测 140ms+），单连接吞吐被往返时延压制；
+     * 3 条 Range 并行能把一首 30~80MB 的 TS 拉快 2~3 倍，配合队列预热做到
+     * 「点歌前台无感」。OkDownload 的策略会在源站不支持 Range 时自动退回单连接。
+     */
+    private const val CONNECTION_COUNT = 3
+
     interface DownloadCallback {
         fun onDownloadStart(song: Song)
         fun onDownloadProgress(song: Song, progress: Int)
@@ -234,6 +243,7 @@ object SongOkDownloadManager {
             .setFilename(partial.name)
             .setPassIfAlreadyCompleted(false)
             .setMinIntervalMillisCallbackProcess(250)
+            .setConnectionCount(CONNECTION_COUNT)
             .build()
         tasks[key] = task
         pending.remove(key)

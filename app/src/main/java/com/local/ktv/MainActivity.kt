@@ -487,6 +487,8 @@ class MainActivity : AppCompatActivity() {
             runCatching { SongCacheGuard.cleanupLeftovers() }
                 .onFailure { Log.w(TAG, "cleanup cache leftovers failed", it) }
         }
+        // 每小时维护一次缓存（TTL / 上限 / 预留线）——KTV 常开不重启也保持缓存新鲜。
+        main.postDelayed(cacheMaintainer, 30 * 60 * 1000L)
         stateDatabase = KtvStateDatabase(applicationContext)
         if (clearDownloadsOnBoot) clearDownloadedFilesOnBoot()
         val restoredState = runCatching {
@@ -518,6 +520,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // 缓存策略（24h 过期 → 容量上限 → 预留线）放在**已点队列恢复之后**再执行：
+        // 排在启动 io 里会有竞态——队列还没恢复时保护名单是空的，可能误删待播歌曲。
+        main.postDelayed({
+            io.execute {
+                runCatching { SongCacheGuard.enforcePolicy("启动清理") }
+                    .onFailure { Log.w(TAG, "enforce cache policy failed", it) }
+            }
+        }, 15_000L)
+
         applyScreenBrightness()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager?
         // 初始化 API 客户端 (歌曲下载链接)
@@ -5402,6 +5413,9 @@ class MainActivity : AppCompatActivity() {
             setupPlayerListeners(song, startPositionMs, playbackGeneration)
             player!!.setVideoURI(Uri.fromFile(f))
             if (playWhenPrepared) player!!.start()
+            // 当前歌已开播，顺手把已点队列里下一首还没落盘的歌拉下来：
+            // 唱完切歌时大概率已经就绪，做到「点歌前台无感」。
+            runCatching { prefetchNextQueuedSong() }
         } catch (e: Exception) {
             playbackPreparing = false
             Log.e(TAG, "playLocalFile error: " + e.message, e)
@@ -5601,6 +5615,22 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    /**
+     * 前台无感点歌：当前歌开播后，把已点队列里**下一首还没落盘**的歌提前拉下来。
+     *
+     * 已点的歌本来就会在点歌瞬间开始下载；这里兜的是两种情况：
+     * 重启后恢复的已点队列（文件已被清理）、以及缓存被淘汰后排在后面的歌。
+     * 幂等：正在下载/已下载的会跳过。
+     */
+    private fun prefetchNextQueuedSong() {
+        val next = orderQueue.orEmpty().firstOrNull { song ->
+            !isDownloading(song) && !SongOkDownloadManager.isDownloaded(song)
+        } ?: return
+        Log.i(TAG, "prefetch next queued song: ${stableId(next)} ${next.title}")
+        MiliLog.info("PREFETCH id=${extractTid(next)} title=${next.title}")
+        downloadSong(next)
+    }
+
     private fun switchToLocalPlayback(song: Song?) {
         if (currentSong == null || !currentSong!!.equals(song)) return
         if (song == null || !hasPlayableLocalFile(song)) return
@@ -5764,7 +5794,7 @@ class MainActivity : AppCompatActivity() {
                         switchToLocalPlayback(song)
                     }
                 })
-                enforceStorageReserve()
+                maintainCachePolicy()
             }
 
             override fun onDownloadFailed(song: Song, error: String) {
@@ -9204,11 +9234,17 @@ class MainActivity : AppCompatActivity() {
                 },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB（可用 ${formatSize(SongCacheGuard.freeBytes())}）") { showReserveStorageDialog() },
-                SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "当剩余存储空间低于预留空间时，自动删除最久未使用的歌曲", action = {
+                SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "24 小时未唱自动过期；超过容量上限或低于预留空间时删最久未唱的", action = {
                     autoDeleteSongs = !autoDeleteSongs
                     saveState()
-                    if (autoDeleteSongs) enforceStorageReserve(showResult = true)
+                    if (autoDeleteSongs) maintainCachePolicy(showResult = true)
                 }, checked = autoDeleteSongs),
+                SettingsEntry(
+                    R.drawable.ott_ic_setting_storage_space,
+                    "歌曲缓存",
+                    "已缓存 ${SongCacheGuard.cachedCount()} 首 / ${formatSize(SongCacheGuard.cachedBytes())} · 上限 ${formatSize(SongCacheGuard.cacheCapBytes())}（按存储自动）· 24 小时未唱过期",
+                    "立即清理",
+                ) { maintainCachePolicy(showResult = true) },
                 SettingsEntry(R.drawable.ott_ic_data_upgrade, "重置数据库", "删除本地数据库并重新下载", "重置") { confirmResetDatabase() },
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "硬盘读写权限") { toast(storageStatusText()) },
             )
@@ -9467,18 +9503,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun isBelowReservedStorage(): Boolean = SongCacheGuard.freeBytes() < SongCacheGuard.reserveBytes
 
-    private fun enforceStorageReserve(showResult: Boolean = false) {
-        if (!autoDeleteSongs || !isBelowReservedStorage()) return
+    /**
+     * 统一缓存维护入口（下载完成后 / 定时 / 设置变更时调用）：
+     * 24 小时过期 → 容量上限（总存储 20%，512MB~4GB）→ 预留线。
+     */
+    private fun maintainCachePolicy(showResult: Boolean = false) {
+        if (!autoDeleteSongs) return
         io.execute {
-            val deleted = SongCacheGuard.enforceReserve()
+            val deleted = SongCacheGuard.enforcePolicy("应用内维护")
             val enough = !isBelowReservedStorage()
             if (showResult) main.post {
-                toast(
-                    if (enough) "已清理 $deleted 首歌曲，预留空间已恢复"
-                    else "已清理 $deleted 首歌曲，受保护歌曲不会被删除，空间仍不足",
-                )
+                if (deleted > 0) {
+                    toast("已清理 $deleted 首歌曲（24 小时未唱 / 超上限 / 低于预留）")
+                } else if (!enough) {
+                    toast("受保护歌曲不会被删除，空间仍不足")
+                }
                 if (browseMode == "settings_section") showSettingsSection(1, false)
             }
+        }
+    }
+
+    /** 每小时触发一次缓存维护；KTV 常开不重启也能维持「短缓存」。 */
+    private val cacheMaintainer: Runnable = object : Runnable {
+        override fun run() {
+            maintainCachePolicy()
+            main.postDelayed(this, CACHE_MAINTAIN_INTERVAL_MS)
         }
     }
 
@@ -9729,7 +9778,7 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
                 reserveStorageGb = values[selected]
                 saveState()
-                if (autoDeleteSongs) enforceStorageReserve(showResult = true)
+                if (autoDeleteSongs) maintainCachePolicy(showResult = true)
                 showSettingsSection(1, false)
             }.create().showForTv()
     }
@@ -11220,6 +11269,8 @@ class MainActivity : AppCompatActivity() {
         private const val LEGACY_PACKAGE = "com.origjoy.local.ktv"
         private const val LEGACY_KTV_ID = "10006789"        // 门店/包厢 id
         private const val HEARTBEAT_INTERVAL_MS = 3600_000L
+        /** 缓存维护周期：每小时一次（TTL 24h / 容量上限 / 预留线）。 */
+        private const val CACHE_MAINTAIN_INTERVAL_MS = 60 * 60 * 1000L
         /** 公放候选预热时，外部目录扫描（可能遍历 /storage/ 各挂载点）的超时上限。 */
         private const val RANDOM_SCAN_TIMEOUT_MS = 4_000L
 

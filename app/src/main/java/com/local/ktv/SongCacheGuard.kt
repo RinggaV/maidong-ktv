@@ -49,6 +49,20 @@ object SongCacheGuard {
     /** 未完成下载的残留文件，超过这个时长才清理（短时间内的断点仍可续传）。 */
     private const val STALE_PARTIAL_MS = 24 * 60 * 60 * 1000L
 
+    /**
+     * 缓存**过期时间**：一首歌最后一次播放后超过 24 小时没再唱，就不再保留。
+     *
+     * KTV 的热门歌曲高度重复，当天点过的歌当天大概率还会再点；隔天没点的，
+     * 重新下载的成本（几十秒）低于长期占着 30~80MB 的空间。`playLocalFile()`
+     * 每次播放都会刷新 `lastModified`，所以「常唱」的歌永远不会过期。
+     */
+    const val CACHE_TTL_MS = 24L * 60 * 60 * 1000
+
+    /** 缓存上限 = 总存储的这一比例，再夹在 [CACHE_CAP_MIN] / [CACHE_CAP_MAX] 之间。 */
+    private const val CACHE_CAP_RATIO = 0.20
+    private const val CACHE_CAP_MIN = 512L * 1024 * 1024
+    private const val CACHE_CAP_MAX = 4L * 1024 * 1024 * 1024
+
     /** 解密中间文件的保护窗口（finalizeDownload 里会短暂存在）。 */
     private const val DECRYPTED_GRACE_MS = 10 * 60 * 1000L
 
@@ -127,6 +141,96 @@ object SongCacheGuard {
     }
 
     /**
+     * 缓存大小**自动上限**：总存储的 20%，夹在 512MB~4GB。
+     *
+     * 依据：8GB 老盒子 → 512MB（下限兜底，约 10 首歌）；16GB → 3.2GB（约 50 首）；
+     * 32GB+ → 4GB（上限，再多就浪费盘了）。加上 [CACHE_TTL_MS] 的 24 小时过期，
+     * 缓存实际占用 = min(热门歌曲 24h 的用量, 上限)。
+     */
+    fun cacheCapBytes(): Long = runCatching {
+        val stat = android.os.StatFs(AppPaths.root.absolutePath)
+        (stat.totalBytes * CACHE_CAP_RATIO).toLong().coerceIn(CACHE_CAP_MIN, CACHE_CAP_MAX)
+    }.getOrDefault(CACHE_CAP_MIN)
+
+    /**
+     * **统一缓存策略入口**（2026-12-05 起）：过期 → 超限 → 预留线，依次执行。
+     *
+     * 调用时机：启动、每张歌曲下载完成后、每小时定时。
+     * 每一步都遵守三条硬约束：受保护文件不删、15 分钟内落盘的不删、保底 [MIN_KEEP_SONGS] 首。
+     */
+    fun enforcePolicy(reason: String = "缓存维护"): Int {
+        if (!autoDelete) return 0
+        var removed = purgeExpired(reason)
+        removed += trimToCap(reason)
+        removed += enforceReserve(reason)
+        return removed
+    }
+
+    /** 1) 过期清理：超过 [CACHE_TTL_MS] 没唱过的歌直接删（按最久未播放的先删）。 */
+    private fun purgeExpired(reason: String): Int {
+        val now = System.currentTimeMillis()
+        val horizon = now - CACHE_TTL_MS
+        val protectedNames = runCatching { protectedProvider() }.getOrDefault(emptySet())
+        val candidates = cachedFiles()
+            .filter { it.name !in protectedNames }
+            .filter { now - it.lastModified() > RECENT_GRACE_MS }
+            .sortedBy { it.lastModified() }
+        if (candidates.none { it.lastModified() < horizon }) return 0
+
+        val removed = ArrayList<String>()
+        var remaining = cachedCount()
+        for (file in candidates) {
+            if (remaining <= MIN_KEEP_SONGS) break
+            if (file.lastModified() >= horizon) break   // 已按时间升序，后面都更新
+            deleteSongFile(file)
+            if (!file.exists()) {
+                removed += file.name
+                remaining--
+            }
+        }
+        notifyRemoved("TTL 过期（$reason）", removed)
+        return removed.size
+    }
+
+    /** 2) 超限清理：缓存总量超过 [cacheCapBytes] 时，按最久未播放淘汰到位。 */
+    private fun trimToCap(reason: String): Int {
+        val cap = cacheCapBytes()
+        var used = cachedBytes()
+        if (used <= cap) return 0
+        val now = System.currentTimeMillis()
+        val protectedNames = runCatching { protectedProvider() }.getOrDefault(emptySet())
+        val candidates = cachedFiles()
+            .filter { it.name !in protectedNames }
+            .filter { now - it.lastModified() > RECENT_GRACE_MS }
+            .sortedBy { it.lastModified() }
+        val removed = ArrayList<String>()
+        var remaining = cachedCount()
+        for (file in candidates) {
+            if (used <= cap || remaining <= MIN_KEEP_SONGS) break
+            val size = file.length()
+            deleteSongFile(file)
+            if (!file.exists()) {
+                removed += file.name
+                used -= size
+                remaining--
+            }
+        }
+        notifyRemoved("超上限（$reason）", removed)
+        return removed.size
+    }
+
+    /** 删除结果统一上报（日志 + evictedListener 同步 Song.path / 下载记录）。 */
+    private fun notifyRemoved(reason: String, removed: List<String>) {
+        if (removed.isEmpty()) return
+        Log.i(TAG, "evicted ${removed.size} cached song(s) for $reason, free=${mb(freeBytes())}")
+        MiliLog.notice(
+            "CACHE 清理 reason=$reason 删除=${removed.size}首 " +
+                "剩余=${cachedCount()}首/${mb(cachedBytes())} 可用=${mb(freeBytes())}",
+        )
+        runCatching { evictedListener?.invoke(removed) }
+    }
+
+    /**
      * 把可用空间拉回到预留线以上。
      *
      * ⚠️ 预留线可能**物理上达不到**：曲库本身就占近 1GB，若用户把预留设成 1GB，
@@ -197,15 +301,7 @@ object SongCacheGuard {
                 break
             }
         }
-        if (removed.isNotEmpty()) {
-            // 删完再算一次：usableSpace 是唯一可靠的「真的腾出来了」判据。
-            Log.i(TAG, "evicted ${removed.size} cached song(s) for $reason, free=${mb(freeBytes())}")
-            MiliLog.notice(
-                "CACHE 清理 reason=$reason 删除=${removed.size}首 " +
-                    "剩余=${cachedCount()}首/${mb(cachedBytes())} 可用=${mb(freeBytes())}",
-            )
-            runCatching { evictedListener?.invoke(removed) }
-        }
+        notifyRemoved(reason, removed)
         return removed.size
     }
 
@@ -265,7 +361,8 @@ object SongCacheGuard {
 
     /** 单行统计，便于远程日志检索。 */
     fun stats(): String = "缓存=${cachedCount()}首/${mb(cachedBytes())} " +
-        "可用=${mb(freeBytes())} 预留=${mb(reserveBytes)} auto=${if (autoDelete) 1 else 0}"
+        "可用=${mb(freeBytes())} 预留=${mb(reserveBytes)} " +
+        "上限=${mb(cacheCapBytes())} TTL=24h auto=${if (autoDelete) 1 else 0}"
 
     /** 删一首歌及其同名 sidecar（`xxx.original.ts` / `xxx.lrc` 等）。 */
     private fun deleteSongFile(file: File) {

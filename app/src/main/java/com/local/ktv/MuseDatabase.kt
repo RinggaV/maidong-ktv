@@ -155,6 +155,14 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
+        // 「查无此人」必须短路：下面的 EXISTS 会对**每首歌**执行一次歌手子查询，
+        // 无匹配时等于 71 万次扫描（Android 9 盒子实测 55 秒不返回）。
+        // 先花一次小查询确认确有歌手，再进主查询（有匹配时原查询走索引，很快）。
+        val hasSinger = count(
+            "SELECT EXISTS(SELECT 1 FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition)",
+            singerArgs.toTypedArray(),
+        ) > 0
+        if (!hasSinger) return mutableListOf()
         return songs(
             "$SONG_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
@@ -175,6 +183,14 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
+        // 与 searchSongsBySingerKeyword 同理：无匹配歌手时 EXISTS 会退化成全表扫描
+        if (count(
+                "SELECT EXISTS(SELECT 1 FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition)",
+                singerArgs.toTypedArray(),
+            ) == 0
+        ) {
+            return 0
+        }
         return count(
             "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
