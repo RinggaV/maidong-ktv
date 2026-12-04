@@ -20,3 +20,6 @@ gradle.properties
 # Temp files
 .tmp_muse.db
 tools/__pycache__/
+
+# 本地工作区数据(会话记忆等), 不入库
+.workbuddy/
