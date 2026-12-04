@@ -28,6 +28,13 @@ object SongCacheGuard {
     /** 单曲下载预算：KTV 的 TS 普遍 30~80MB，取 96MB 作为「还能再下一首」的保守值。 */
     const val SONG_BUDGET_BYTES = 96L * 1024 * 1024
 
+    /**
+     * 预留线达不到时仍允许下载的**保底余量**（在 [SONG_BUDGET_BYTES] 之外）。
+     *
+     * 96 + 192 = 288MB 可用就允许点歌：够放一首 30~80MB 的 TS，也不会把系统盘写到危险水位。
+     */
+    private const val MIN_HEADROOM_BYTES = 192L * 1024 * 1024
+
     /** 15 分钟内写过的文件视为「正在写盘」，不参与淘汰。 */
     private const val RECENT_GRACE_MS = 15 * 60 * 1000L
 
@@ -82,8 +89,20 @@ object SongCacheGuard {
         return total
     }
 
-    /** 「可用空间」扣掉预留后，是否还够再下一首歌。 */
-    fun hasRoomForNewSong(): Boolean = freeBytes() - reserveBytes >= SONG_BUDGET_BYTES
+    /**
+     * 「可用空间」扣掉预留后，是否还够再下一首歌。
+     *
+     * ⚠️ **预留是软目标，不能当成硬门槛**：曲库本身就占几百 MB，小容量设备上
+     * 「预留 1GB」可能永远达不到。2026-12-05 现场：盒子可用 834MB、预留 1GB，
+     * 结果每一首歌都判空间不足，点歌全部报「未加入已点」——机器有电有网却唱不了。
+     * 所以预留线达不到时，只要还够「一首歌 + 保底余量」就放行；真正防写满靠
+     * [SONG_BUDGET_BYTES] 与写入/解密前的硬护栏。
+     */
+    fun hasRoomForNewSong(): Boolean {
+        val free = freeBytes()
+        if (free - reserveBytes >= SONG_BUDGET_BYTES) return true
+        return free >= SONG_BUDGET_BYTES + MIN_HEADROOM_BYTES
+    }
 
     /** 下载前的空间不足提示文案（带上可用/预留，现场一眼能判断是空间还是网络问题）。 */
     fun roomFailureText(): String = "存储空间不足（可用 ${mb(freeBytes())}，需保留 ${mb(reserveBytes)}）" +
@@ -91,9 +110,21 @@ object SongCacheGuard {
 
     /**
      * 腾出「预留空间 + 一首歌」的预算。
+     *
+     * 预留线不可达（盘太小）时退而求其次：只凑「一首歌 + 保底余量」，
+     * 否则会把公放缓存删空却依然不达标。
+     *
      * @return 实际删除的文件数
      */
-    fun makeRoomForNewSong(reason: String): Int = evictUntil(reserveBytes + SONG_BUDGET_BYTES, reason)
+    fun makeRoomForNewSong(reason: String): Int {
+        val hardTarget = reserveBytes + SONG_BUDGET_BYTES
+        val target = if (freeBytes() + cachedBytes() >= hardTarget) {
+            hardTarget
+        } else {
+            SONG_BUDGET_BYTES + MIN_HEADROOM_BYTES
+        }
+        return evictUntil(target, reason)
+    }
 
     /**
      * 把可用空间拉回到预留线以上。

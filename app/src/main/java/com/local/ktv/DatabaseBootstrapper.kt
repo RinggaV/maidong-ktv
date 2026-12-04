@@ -127,6 +127,8 @@ object DatabaseBootstrapper {
                         "SLIM-LIB 安装失败，回落官方同步：" +
                             "${error.javaClass.simpleName}: ${error.message}",
                     )
+                    // 让界面说清「为什么曲库变大了」：现场看到 990MB 会以为没瘦身成功
+                    onProgress(2, "精简曲库不可用（${error.message}），改用官方曲库约 990MB")
                     MuseDbSync.download(onProgress)
                 }
             } else {
