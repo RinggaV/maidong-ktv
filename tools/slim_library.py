@@ -128,26 +128,60 @@ def sync(cookie: str) -> dict:
 
 
 def download(url: str, dest: str) -> str:
-    """下载官方压缩包，返回 md5。"""
-    log(f"下载 {url.split('/')[2]} …")
-    digest = hashlib.md5()
-    start = time.time()
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=120) as r, open(dest, "wb") as out:
-        total = int(r.headers.get("Content-Length") or 0)
-        read = 0
-        last = 0
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
+    """下载官方压缩包，返回 md5。
+
+    runner 到官方 CDN 的链路偶尔只有几十 KB/s 且会中途断流（2026-12-05 两次
+    构建都挂在 120s 读超时上），所以必须：断点续传（Range）+ 多次重试 + 总预算。
+    单纯一次 urlopen 在慢链路上必然失败。
+    """
+    budget_s = 45 * 60
+    attempts = 8
+    start_all = time.time()
+    for attempt in range(1, attempts + 1):
+        offset = os.path.getsize(dest) if os.path.exists(dest) else 0
+        headers = {"User-Agent": UA}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+            log(f"续传 from {offset // 1048576}MB（第 {attempt} 次尝试）")
+        else:
+            log(f"下载 {url.split('/')[2]}（第 {attempt} 次尝试）")
+        digest = hashlib.md5()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90) as r, open(dest, "ab" if offset else "wb") as out:
+                code = getattr(r, "status", 200)
+                if offset and code == 200:
+                    # 服务器忽略 Range：从头来
+                    out.seek(0)
+                    out.truncate()
+                    offset = 0
+                total = int(r.headers.get("Content-Length") or 0) + offset
+                read = offset
+                last = offset
+                start = time.time()
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    digest.update(chunk)
+                    read += len(chunk)
+                    if total and read - last > 50 * 1024 * 1024:
+                        last = read
+                        log(f"  {read // 1048576}MB / {total // 1048576}MB  {(read - offset) / 1048576 / max(time.time() - start, .001):.1f}MB/s")
+            if read >= 16 * 1024 * 1024:  # CDN 正常时 420MB；16MB 下限防半截就断
+                log(f"下载完成 {os.path.getsize(dest) // 1048576}MB")
                 break
-            out.write(chunk)
-            digest.update(chunk)
-            read += len(chunk)
-            if total and read - last > 50 * 1024 * 1024:
-                last = read
-                log(f"  {read // 1048576}MB / {total // 1048576}MB  {read / 1048576 / max(time.time() - start, .001):.1f}MB/s")
-    log(f"下载完成 {os.path.getsize(dest) // 1048576}MB")
-    return digest.hexdigest().upper()
+            log(f"  链路中断在 {read // 1048576}MB，稍后续传")
+        except Exception as e:  # noqa: BLE001 - 链路问题统一走重试
+            log(f"  下载异常：{type(e).__name__}: {e}，稍后续传")
+        if time.time() - start_all > budget_s:
+            got = (os.path.getsize(dest) if os.path.exists(dest) else 0) // 1048576
+            raise RuntimeError(f"下载超总预算 {budget_s // 60} 分钟，已得 {got}MB")
+        time.sleep(min(30, 5 * attempt))
+    else:
+        raise RuntimeError("官方压缩包多次续传后仍不完整")
+    # 续传过的文件不能只对最后一段做 md5：全量重算
+    return md5_of(dest)
 
 
 def decompress(gz_path: str, db_path: str) -> None:
