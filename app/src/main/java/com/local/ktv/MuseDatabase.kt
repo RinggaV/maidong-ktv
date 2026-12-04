@@ -155,14 +155,26 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
-        // 「查无此人」必须短路：下面的 EXISTS 会对**每首歌**执行一次歌手子查询，
-        // 无匹配时等于 71 万次扫描（Android 9 盒子实测 55 秒不返回）。
-        // 先花一次小查询确认确有歌手，再进主查询（有匹配时原查询走索引，很快）。
-        val hasSinger = count(
-            "SELECT EXISTS(SELECT 1 FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition)",
+        // 先解出歌手 id，再经 ssr(singer_id) → songs(id) 索引反查歌曲。
+        // 原来的 EXISTS 是**逐首歌**执行歌手子查询：命中歌手多时能靠 LIMIT 提前结束，
+        // 但命中歌手少（如查 LOVE*）就要扫完 71 万行（实测 45 秒，单连接库会堵住所有请求）。
+        val ids = rows(
+            "SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition LIMIT 501",
             singerArgs.toTypedArray(),
-        ) > 0
-        if (!hasSinger) return mutableListOf()
+        ) { cursor -> cursor.getString(0) }.filterNotNull().filter(String::isNotEmpty)
+        if (ids.isEmpty()) return mutableListOf()
+        if (ids.size <= 500) {
+            // 窄匹配（≤500 名歌手）：IN + 索引反查，实测 0.02s。
+            val placeholders = List(ids.size) { "?" }.joinToString(",")
+            return songs(
+                "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
+                    "SELECT ssr.song_id FROM song_singer_relations ssr " +
+                    "WHERE ssr.singer_id IN ($placeholders)) " +
+                    "$RECOMMEND_ORDER, s.name ASC LIMIT ? OFFSET ?",
+                (ids + limit.toString() + offset.toString()).toTypedArray(),
+            )
+        }
+        // 宽匹配（>500 名歌手）：命中歌曲极多，EXISTS 可以靠 LIMIT 提前结束，反而快。
         return songs(
             "$SONG_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
@@ -183,19 +195,13 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
-        // 与 searchSongsBySingerKeyword 同理：无匹配歌手时 EXISTS 会退化成全表扫描
-        if (count(
-                "SELECT EXISTS(SELECT 1 FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition)",
-                singerArgs.toTypedArray(),
-            ) == 0
-        ) {
-            return 0
-        }
+        // 计数用「关联表 DISTINCT」而不是对 songs 跑 EXISTS：后者无论宽窄都要扫全表
+        //（实测 LOVE* 17s / Z* 29s），前者全场景 ≤0.2s。
         return count(
-            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS (" +
-                "SELECT 1 FROM song_singer_relations ssr " +
-                "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
-                "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCondition)",
+            "SELECT COUNT(*) FROM (SELECT DISTINCT ssr.song_id FROM song_singer_relations ssr " +
+                "WHERE ssr.singer_id IN (" +
+                "SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition) " +
+                "LIMIT ${SEARCH_COUNT_CAP + 1})",
             singerArgs.toTypedArray(),
         )
     }
