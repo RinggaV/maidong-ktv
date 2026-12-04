@@ -24,18 +24,21 @@ import javax.crypto.Cipher
  * 这是原版「时光KTV / 麦动」的曲库分发方式，取代此前临时使用的分片分发方案。
  * 授权门控发生在服务端(未授权设备 sync 返回空 files)，本地只负责完整复刻请求协议。
  *
- * ## 低存储空间设备的峰值控制（v1.6.0）
+ * ## 低存储空间设备的峰值控制（v1.6.0 起）
  *
  * 曲库压缩包约 430MB、解压后约 965MB。老版本在安装阶段会出现
  * 「旧库 965 + 新库 965 + 压缩包 430 ≈ 2.36GB」三份共存，8GB 的老盒子（可用常常只有 1~2GB）
- * 到这一步就 ENOSPC。现在按**实测可用空间**选路径：
+ * 到这一步就 ENOSPC。现在按**实测可用空间**选路径（`need` 见 [planSpace]，当前约 1.06GB）：
  *
  * | 可用空间 | 路径 | 峰值 |
  * |---|---|---|
- * | ≥ 压缩包 + 解压后 + 256MB | 先落压缩包 → 校验 → 解压 → 安装（保留旧库可回退） | ≈2.36GB |
- * | ≥ 解压后 + 256MB | **边下边解压**（不落压缩包）→ 校验 → 安装（保留旧库） | ≈1.93GB |
- * | ≥ 解压后 + 256MB - 旧库 | 边下边解压，**先删旧库**再安装 | ≈0.97GB |
- * | 更低 | 先回收歌曲缓存再判断；仍不够则明确报错（不再白下 430MB） | — |
+ * | ≥ 压缩包 + need + 160MB | 先落压缩包 → 校验 → 解压 → 安装（保留旧库可回退） | ≈1.65GB |
+ * | ≥ need | **边下边解压**（不落压缩包）→ 校验 → 安装（保留旧库） | ≈1.93GB* |
+ * | ≥ need - 旧库 | 边下边解压，**先删旧库**再安装 | ≈1.0GB |
+ * | 更低 | 先回收歌曲缓存/中间文件再判断；仍不够则明确报错（不再白下 430MB） | — |
+ *
+ * \* 保留旧库时的实际峰值 = 旧库 + 新库 ≈1.93GB；若可用空间只够一份，会走「先删旧库」这行。
+ * 结论：**1.1GB 可用空间即可完成曲库更新**（早期版本要 1.29GB，卡死了大量设备）。
  *
  * 关键收益：**任何情况下都不再落 430MB 的 `.gz` 临时文件**（除空间充裕时为了「校验后再解压」
  * 的可回退性），并且空间紧张时不再同时保留新旧两份曲库。下载/解压过程中每 64MB 校验一次
@@ -52,12 +55,26 @@ object MuseDbSync {
     private const val MODE = "ott"
     private const val IP = "172.16.32.15"
 
-    /** 实测曲库压缩包 430MB → 解压 965MB，取 2.4 作为保守倍率（曲库增大时留余量）。 */
-    private const val DB_EXPAND_RATIO = 2.4
+    /**
+     * 压缩包 → 解压后的大小倍率。实测 430MB → 965MB（2.24×），取 2.35 留一点增长余量。
+     *
+     * ⚠️ 不要再调回 2.4/2.5：这个系数直接决定「1.2GB 可用空间的设备能不能更新」。
+     * 2.4+256MB 余量会把门槛推到 1288MB，恰好卡死大量 8GB 老盒子（现场实测）。
+     */
+    private const val DB_EXPAND_RATIO = 2.35
     /** 取不到 Content-Length 时的解压后大小兜底（当前约 965MB）。 */
-    private const val FALLBACK_DB_BYTES = 1024L * 1024 * 1024
-    /** 安装/解压期间必须保留的余量。 */
-    private const val MARGIN_BYTES = 256L * 1024 * 1024
+    private const val FALLBACK_DB_BYTES = 980L * 1024 * 1024
+    /**
+     * 安装/解压期间要保留的余量。
+     *
+     * 只要 48MB：`guardFreeSpace` 每 64MB 还会硬校验一次（低于 32MB 立即中止），
+     * 这层兜底足以保证不会把系统分区写爆；余量再大就只是白抬门槛。
+     */
+    private const val MARGIN_BYTES = 48L * 1024 * 1024
+    /** 「压缩包也落盘」这条舒服路径额外需要的余量（只影响是否走可回退模式，不影响能否更新）。 */
+    private const val COMFORT_BYTES = 160L * 1024 * 1024
+    /** 解压后大小的经验下限：曲库再怎么变也不会低于这个数。 */
+    private const val FLOOR_DB_BYTES = 900L * 1024 * 1024
     /** 写盘过程中剩余空间低于该值立即中止，保证系统还能正常运转。 */
     private const val MIN_FREE_AFTER_WRITE = 32L * 1024 * 1024
 
@@ -169,45 +186,67 @@ object MuseDbSync {
     /**
      * 按**当前真实可用空间**决定走哪条路（见类注释的表格）。
      *
-     * 空间实在不够时会先回收歌曲缓存（曲库是 App 的必需品，缓存可以重新下载），
-     * 这样老设备不会因为「缓存占了几百 MB」而彻底无法更新曲库。
+     * 门槛计算（这是低空间设备能不能更新的关键，改动前先看现场数据）：
+     * ```
+     * 解压后大小 ≈ max(压缩包 × 2.35, 旧库实测 + 8MB, 900MB)
+     * 需要空间   = 解压后大小 + 48MB
+     * ```
+     * 当前曲库：压缩包 430MB → 推算 1010MB，实测解压后 965MB → need ≈ 1058MB。
+     * 也就是说 **1.1GB 可用空间就能更新**；不再像早期那样要 1.29GB。
      */
     private fun planSpace(
         dir: File,
         compressedBytes: Long,
         onProgress: (Int, String?) -> Unit,
     ): SpacePlan {
-        val expectedDb = if (compressedBytes > 0) {
-            (compressedBytes * DB_EXPAND_RATIO).toLong()
-        } else {
-            FALLBACK_DB_BYTES
-        }
         val oldDbBytes = if (target.exists()) target.length() else 0L
-        val streamNeed = expectedDb + MARGIN_BYTES
+        val expectedDb = maxOf(
+            if (compressedBytes > 0) (compressedBytes * DB_EXPAND_RATIO).toLong() else 0L,
+            if (oldDbBytes > 0) oldDbBytes + 8L * 1024 * 1024 else 0L,
+            FLOOR_DB_BYTES,
+        )
+        val need = expectedDb + MARGIN_BYTES
         var free = dir.usableSpace
+        MiliLog.info(
+            "DB-SPACE free=${mb(free)} old=${mb(oldDbBytes)} compressed=${mb(compressedBytes)} " +
+                "expectDb=${mb(expectedDb)} need=${mb(need)}",
+        )
 
-        // 1. 空间充裕：保留老路径（先校验再解压，失败还能回退旧库）。
-        if (compressedBytes > 0 && free >= compressedBytes + streamNeed) {
+        // 1. 空间充裕：压缩包也落盘（先校验、失败可回退旧库）
+        if (compressedBytes > 0 && free >= compressedBytes + need + COMFORT_BYTES) {
             return SpacePlan(useCompressedFile = true, dropOldDb = false)
         }
-        // 2. 中等：边下边解压，省掉 430MB 压缩包，旧库仍保留可回退。
-        if (free >= streamNeed) return SpacePlan(useCompressedFile = false, dropOldDb = false)
-        // 3. 紧张：旧库占着约 1GB，先删掉它换空间。
-        if (free + oldDbBytes >= streamNeed) return SpacePlan(useCompressedFile = false, dropOldDb = true)
+        // 2. 中等：边下边解压，旧库保留
+        if (free >= need) return SpacePlan(useCompressedFile = false, dropOldDb = false)
+        // 3. 紧张：旧库占着约 1GB，删掉它换空间（新库装好后即可用）
+        if (free + oldDbBytes >= need) return SpacePlan(useCompressedFile = false, dropOldDb = true)
 
-        // 4. 还不够：回收歌曲缓存后再判断一次。
-        if (SongCacheGuard.autoDelete) {
-            onProgress(0, "空间不足，正在清理歌曲缓存")
-            SongCacheGuard.evictUntil(streamNeed, "曲库更新")
-            free = dir.usableSpace
-            if (free >= streamNeed) return SpacePlan(useCompressedFile = false, dropOldDb = false)
-            if (free + oldDbBytes >= streamNeed) {
-                return SpacePlan(useCompressedFile = false, dropOldDb = true)
+        // 4. 还不够：先回收歌曲缓存 + 中间文件，再判断一次
+        onProgress(0, "空间不足，正在清理缓存")
+        val evicted = SongCacheGuard.evictUntil(need, "曲库更新")
+        val reclaimed = SongCacheGuard.reclaimTemporaries()
+        free = dir.usableSpace
+        MiliLog.warn(
+            "DB-SPACE rescue evicted=${evicted}首 reclaimed=${mb(reclaimed)} " +
+                "free=${mb(free)} need=${mb(need)}",
+        )
+        if (free >= need) return SpacePlan(useCompressedFile = false, dropOldDb = false)
+        if (free + oldDbBytes >= need) return SpacePlan(useCompressedFile = false, dropOldDb = true)
+
+        val cleaned = buildString {
+            if (evicted > 0) append("已清理 $evicted 首歌曲缓存")
+            if (reclaimed > 0) {
+                if (isNotEmpty()) append("、")
+                append("已清理 ${mb(reclaimed)} 临时文件")
             }
         }
         error(
-            "存储空间不足：曲库需要约 ${gb(streamNeed)} 可用空间，当前可用 ${gb(free)}。" +
-                "请清理设备空间，或在「设置 → 数据设置」里调低「预留存储空间」后重试",
+            "存储空间不足：曲库更新需要约 ${gb(need)} 可用空间，当前 ${gb(free)}" +
+                if (cleaned.isEmpty()) {
+                    "。请清理设备空间，或在「设置 → 数据设置」里调低「预留存储空间」后重试"
+                } else {
+                    "（$cleaned，仍不够）。请在「设置 → 数据设置」里调低「预留存储空间」，或清理设备上的其他文件"
+                },
         )
     }
 

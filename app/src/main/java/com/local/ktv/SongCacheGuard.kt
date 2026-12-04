@@ -31,6 +31,14 @@ object SongCacheGuard {
     /** 15 分钟内写过的文件视为「正在写盘」，不参与淘汰。 */
     private const val RECENT_GRACE_MS = 15 * 60 * 1000L
 
+    /**
+     * 淘汰的**保底数量**：无论多缺空间，至少留这么多首可播的歌。
+     *
+     * 没有这条，低空间设备上会出现「预留线根本达不到（曲库本身占了 1GB），
+     * 于是每次下载完成都把缓存删光」——公放曲库被清空、随机播歌选不出候选。
+     */
+    private const val MIN_KEEP_SONGS = 8
+
     /** 未完成下载的残留文件，超过这个时长才清理（短时间内的断点仍可续传）。 */
     private const val STALE_PARTIAL_MS = 24 * 60 * 60 * 1000L
 
@@ -87,8 +95,28 @@ object SongCacheGuard {
      */
     fun makeRoomForNewSong(reason: String): Int = evictUntil(reserveBytes + SONG_BUDGET_BYTES, reason)
 
-    /** 把可用空间拉回到预留线以上。 */
-    fun enforceReserve(reason: String = "低于预留空间"): Int = evictUntil(reserveBytes, reason)
+    /**
+     * 把可用空间拉回到预留线以上。
+     *
+     * ⚠️ 预留线可能**物理上达不到**：曲库本身就占近 1GB，若用户把预留设成 1GB，
+     * 在一个只剩 1GB 的盘上，把缓存删光也凑不出 1GB —— 老版本会一路删到空，
+     * 结果「空间没达标 + 公放曲库被清空」。这里先做可达性判断，达不到就直接跳过：
+     * 「还能不能下歌」由 [hasRoomForNewSong] 逐首歌判断，不需要靠清空缓存来凑数。
+     */
+    fun enforceReserve(reason: String = "低于预留空间"): Int {
+        if (!autoDelete) return 0
+        if (freeBytes() >= reserveBytes) return 0
+        var cacheBytes = 0L
+        cachedFiles().forEach { cacheBytes += it.length() }
+        if (freeBytes() + cacheBytes < reserveBytes) {
+            MiliLog.warn(
+                "CACHE 预留线不可达，跳过清理 free=${mb(freeBytes())} " +
+                    "cache=${mb(cacheBytes)} reserve=${mb(reserveBytes)}",
+            )
+            return 0
+        }
+        return evictUntil(reserveBytes, reason)
+    }
 
     /**
      * 确保至少 [bytes] 可用（不足时按最久未使用淘汰）。
@@ -122,10 +150,21 @@ object SongCacheGuard {
             .sortedBy { it.lastModified() }
 
         val removed = ArrayList<String>()
+        var remaining = cachedFiles().size
         for (file in candidates) {
             if (freeBytes() >= targetFreeBytes) break
+            // 保底：至少留 MIN_KEEP_SONGS 首，宁可下载失败也不把公放曲库删空。
+            if (remaining <= MIN_KEEP_SONGS) break
+            val before = freeBytes()
             deleteSongFile(file)
-            if (!file.exists()) removed += file.name
+            if (file.exists()) continue
+            removed += file.name
+            remaining--
+            if (freeBytes() <= before) {
+                // 删了却没腾出空间（只读挂载/配额异常），继续删也没有意义。
+                Log.w(TAG, "evict made no progress after ${file.name}, stop")
+                break
+            }
         }
         if (removed.isNotEmpty()) {
             // 删完再算一次：usableSpace 是唯一可靠的「真的腾出来了」判据。
@@ -137,6 +176,32 @@ object SongCacheGuard {
             runCatching { evictedListener?.invoke(removed) }
         }
         return removed.size
+    }
+
+    /**
+     * 空间急救：回收**中间文件**（不是正常歌曲），供曲库更新前腾地方。
+     *
+     * 与 [cleanupLeftovers] 的区别是阈值更激进（启动时保守，急救时只要确定不是
+     * 正在写的下载就删）。`.download` 保留 6 小时，避免打断可续传的歌曲下载。
+     * @return 释放的字节数
+     */
+    fun reclaimTemporaries(): Long {
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        allFiles().forEach { file ->
+            val name = file.name.lowercase(Locale.ROOT)
+            val reclaimable = when {
+                name.endsWith(".tmp") -> true
+                name.endsWith(".decrypted") -> now - file.lastModified() > 2 * 60 * 1000L
+                name.endsWith(".download") -> now - file.lastModified() > 6 * 60 * 60 * 1000L
+                else -> false
+            }
+            if (!reclaimable) return@forEach
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) freed += size
+        }
+        if (freed > 0) MiliLog.notice("CACHE 急救清理中间文件 ${freed / 1048576}MB")
+        return freed
     }
 
     /**
