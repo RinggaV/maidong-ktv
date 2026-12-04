@@ -462,6 +462,27 @@ $BT/apksigner verify 目标名.apk
   这样代理即使不可信，篡改的库也会被校验拦下。
   有自己的静态服务器时，把基址插到 `MIRRORS` 最前面（放 `library.json` + `muse-slim.db.gz` 即可），
   无需改其它代码。
+
+### App 内更新（update.json + 国内镜像，2026-12-04 起）
+
+旧实现直连 `api.github.com/.../releases/latest`：国内常常超时/限流（未认证 60 次/小时/IP），
+且 APK 直连 `objects.githubusercontent.com` 只有几 KB/s。现在改成「描述文件 + 多镜像」：
+
+| 环节 | 地址 | 说明 |
+|---|---|---|
+| 描述文件 | `github.com/.../releases/download/update/update.json` | 约 1KB，先从 GitHub 取，失败再用代理 |
+| APK | `github.com/.../releases/download/v<version>/<apk>` | 顺序：`gh-proxy.com` → `ghfast.top` → GitHub |
+
+- 生成脚本：`tools/make_update_json.py`（`--version/--code/--tag/--apk/--notes-file`），
+  CI 的 `Publish versioned release` 步骤在**上传完 APK 之后**才更新它 ——
+  顺序反了会把「指向不存在附件」的描述推给所有设备。
+- `update` 标签**必须是 prerelease**（与 `library` 同理）：`releases/latest` 只取非预发布。
+- App 侧：`AppUpdateManager.check(versionName, versionCode)`；
+  **有 versionCode 时只认 versionCode**（改版本号命名也不会误判）。
+- 下载：Range 断点续传（换镜像接着传）→ `size` + `sha256` 校验 → 包名/versionCode 校验 →
+  签名一致性校验（不一致直接提示「先卸载旧版」，避免安装器只报「应用未安装」）。
+- 兜底：描述文件不可达时仍回落 GitHub API；API 也不可用才判失败。
+- 国内加速原理与曲库一致；有自有静态托管时把基址插到 `AppUpdateManager.PROXIES` 最前面即可。
 - **⚠️ 主线程禁止网络 I/O**：`SongApiClient.getSongDownloadUrl` 的主线程分支只允许走
   本地 DB 兜底（`fetchFromDb`）。1.4.7 曾在该分支先调 `resolveNatively()` ——
   原生兜底最多 7 个源 × 8 秒超时，一旦有主线程调用者就会**卡死 UI 到 ANR**。

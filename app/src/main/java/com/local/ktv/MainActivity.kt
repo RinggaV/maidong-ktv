@@ -828,7 +828,7 @@ class MainActivity : AppCompatActivity() {
         if (updateCheckStarted) return
         updateCheckStarted = true
         if (manual) toast("正在检查更新...")
-        AppUpdateManager.check(BuildConfig.VERSION_NAME) { result ->
+        AppUpdateManager.check(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE) { result ->
             main.post {
                 updateCheckStarted = false
                 result.onSuccess { release ->
@@ -9157,7 +9157,7 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(
                 R.drawable.ott_ic_data_upgrade,
                 "应用更新",
-                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：GitHub Release",
+                "当前版本 ${BuildConfig.VERSION_NAME}，更新源：GitHub（国内镜像加速）",
                 "检查更新",
             ) { checkAppUpdate(true) },
             SettingsEntry(R.drawable.ott_ic_about_us, "关于", actionText = "查看") { showAboutDialog() },

@@ -246,6 +246,9 @@ jobs:
             --jq '.assets[] | "\(.name)  \(.size) bytes  \(.updatedAt)"'
 
       # 手动 + publish=release：版本化 Release（tag = v<versionName>），供 App 内更新检查读取
+      #
+      # 顺序很重要（反了就会把「指向不存在附件」的描述推给所有设备）：
+      #   1) 建/更新 v<version> 并上传 APK → 2) 生成 update.json → 3) 覆盖 update 标签下的描述文件
       - name: Publish versioned release
         if: github.event_name == 'workflow_dispatch' && inputs.publish == 'release'
         env:
@@ -263,3 +266,25 @@ jobs:
           gh release upload "$TAG" "$KTV_APK" --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,assets \
             --jq '"\(.tagName): " + ([.assets[].name] | join(", "))'
+
+          # ---- 更新描述文件（App 的「检查更新」读它，1KB 可走镜像代理）----
+          python3 tools/make_update_json.py \
+            --version "$KTV_VERSION" \
+            --code "$KTV_VERSION_CODE" \
+            --tag "$TAG" \
+            --apk "$KTV_APK" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out "$RUNNER_TEMP/update.json"
+
+          # update 必须是**预发布**：App 更新检查也读 `releases/latest` 作兜底，
+          # 若这里变成正式 Release 会把更新通道指向「只有 json 没有 APK」的标签。
+          if ! gh release view update --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create update --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "更新通道描述" \
+              --notes "App 内「检查更新」读取本标签下的 update.json（由 CI 自动覆盖），请勿删除或转为正式发布。"
+          fi
+          gh release upload update "$RUNNER_TEMP/update.json" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "[publish] update.json 已指向 $TAG"
+          gh release view update --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "  \(.name)  \(.size) bytes  \(.updatedAt)"'
