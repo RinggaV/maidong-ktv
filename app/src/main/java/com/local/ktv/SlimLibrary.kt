@@ -67,6 +67,22 @@ object SlimLibrary {
     private const val MARGIN_BYTES = 48L * 1024 * 1024
     private const val MIN_FREE_AFTER_WRITE = 32L * 1024 * 1024
 
+    /**
+     * 吞吐看门狗：窗口内平均速度低于该值就认定「连接假死」，立刻换源。
+     *
+     * 现场（2026-12-05，门店盒子）实测：到 GitHub 代理 140ms 延迟 + 25% 丢包，
+     * 单连接只剩 1~7KB/s，142MB 要下几个小时；更糟的是连接会**完全停住**却不断开，
+     * `readTimeout` 也等不到（数据偶尔来一两个字节就不会超时）——界面永远停在 0%。
+     * 宁可判定失败去换源/回落官方 CDN，也不要让用户对着 0% 干等。
+     */
+    private const val MIN_SPEED_BPS = 16L * 1024
+    private const val SPEED_WINDOW_MS = 15_000L
+
+    /** 进度文案的最小刷新间隔（按字节），保证慢速时也能看到「MB 在涨」。 */
+    private const val TEXT_REFRESH_BYTES = 4L * 1024 * 1024
+
+    private class SlowLinkException(message: String) : IllegalStateException(message)
+
     data class Descriptor(
         val version: String,
         val md5: String,
@@ -111,9 +127,13 @@ object SlimLibrary {
         val gz = partialGz()
         val tmpDb = partialDb()
         try {
-            onProgress(0, "正在下载精简曲库 0%")
-            downloadFromMirrors(gz, descriptor.size) { pct ->
-                onProgress((pct * 88 / 100).coerceIn(0, 88), "正在下载精简曲库 $pct%")
+            val total = descriptor.size
+            onProgress(0, "正在下载精简曲库 0MB / ${mb(total)}")
+            downloadFromMirrors(gz, total) { pct, written ->
+                onProgress(
+                    (pct * 88 / 100).coerceIn(0, 88),
+                    "正在下载精简曲库 ${mb(written)} / ${mb(total)}",
+                )
             }
             onProgress(89, "正在校验曲库文件")
             check(md5(gz).equals(descriptor.md5, ignoreCase = true)) { "精简曲库校验失败" }
@@ -159,33 +179,44 @@ object SlimLibrary {
     }
 
     /**
-     * 依次尝试 [MIRRORS]，任意一个成功就结束；每个镜像最多试 2 次。
+     * 依次尝试 [MIRRORS]，任意一个成功就结束。
      *
      * 换镜像时**不清空已下载的部分**：所有镜像给的是同一个文件（md5 已固定），
      * 半截文件可以从下一个镜像继续续传。
+     *
+     * 两类失败区别对待：
+     * - **低速/假死**（[SlowLinkException]）→ 直接换下一个镜像，不在同一个死连接上耗时间；
+     * - 普通中断 → 同一镜像内最多重试 2 次（有进展会继续续传）。
      */
     private fun downloadFromMirrors(
         dest: File,
         expectedSize: Long,
-        onProgress: (Int) -> Unit,
+        onProgress: (Int, Long) -> Unit,
     ) {
         var lastError: Throwable? = null
-        for (base in MIRRORS) {
+        mirror@ for (base in MIRRORS) {
             val host = base.substringAfter("//").substringBefore("/")
             val url = "$base/$PAYLOAD"
-            repeat(2) { attempt ->
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
                 try {
                     downloadOnce(url, dest, expectedSize, onProgress)
                     MiliLog.info("SLIM-LIB 下载完成 host=$host size=${dest.length() / 1048576}MB")
                     return
+                } catch (error: SlowLinkException) {
+                    lastError = error
+                    Log.w(TAG, "mirror $host too slow: ${error.message}")
+                    MiliLog.warn("SLIM-LIB 换源 host=$host ${error.message}")
+                    continue@mirror
                 } catch (error: Throwable) {
                     lastError = error
-                    Log.w(TAG, "mirror $host attempt ${attempt + 1} failed: ${error.message}")
+                    Log.w(TAG, "mirror $host attempt $attempt failed: ${error.message}")
                     MiliLog.warn(
-                        "SLIM-LIB 镜像失败 host=$host attempt=${attempt + 1} " +
+                        "SLIM-LIB 镜像失败 host=$host attempt=$attempt " +
                             "${error.javaClass.simpleName}: ${error.message}",
                     )
-                    Thread.sleep(800L)
+                    Thread.sleep(800L * attempt)
                 }
             }
         }
@@ -193,7 +224,7 @@ object SlimLibrary {
     }
 
     /**
-     * 单次下载（支持断点续传）。
+     * 单次下载（支持断点续传 + 低速看门狗）。
      *
      * 服务器返回 206 时追加写；返回 200（不支持 Range）时清空重下。
      */
@@ -201,10 +232,10 @@ object SlimLibrary {
         url: String,
         dest: File,
         expectedSize: Long,
-        onProgress: (Int) -> Unit,
+        onProgress: (Int, Long) -> Unit,
     ) {
         var offset = if (dest.exists()) dest.length() else 0L
-        if (expectedSize > 0 && offset >= expectedSize) {
+        if (expectedSize > 0 && offset > expectedSize) {
             dest.delete()
             offset = 0L
         }
@@ -228,6 +259,10 @@ object SlimLibrary {
             val total = if (code == 206 && bodyLength > 0) offset + bodyLength else bodyLength
             var written = offset
             var lastPercent = -1
+            var lastTextAt = offset
+            var windowStart = System.currentTimeMillis()
+            var windowBytes = 0L
+            var firstWindow = true
             conn.inputStream.buffered(256 * 1024).use { input ->
                 FileOutputStream(dest, offset > 0).use { raw ->
                     BufferedOutputStream(raw, 256 * 1024).use { out ->
@@ -237,12 +272,32 @@ object SlimLibrary {
                             if (count < 0) break
                             out.write(buffer, 0, count)
                             written += count
-                            if (total > 0) {
-                                val pct = (written * 100 / total).toInt().coerceIn(0, 99)
-                                if (pct != lastPercent) {
-                                    lastPercent = pct
-                                    onProgress(pct)
+                            windowBytes += count
+
+                            val now = System.currentTimeMillis()
+                            if (now - windowStart >= SPEED_WINDOW_MS) {
+                                val elapsed = (now - windowStart).coerceAtLeast(1L)
+                                val bps = windowBytes * 1000 / elapsed
+                                // 第一个窗口算预热（建连 + 起步慢），不计入判定
+                                if (!firstWindow && bps < MIN_SPEED_BPS) {
+                                    throw SlowLinkException(
+                                        "下载速度过低 ${bps / 1024}KB/s（<16KB/s）",
+                                    )
                                 }
+                                firstWindow = false
+                                windowStart = now
+                                windowBytes = 0L
+                            }
+
+                            val pct = if (total > 0) {
+                                (written * 100 / total).toInt().coerceIn(0, 99)
+                            } else {
+                                0
+                            }
+                            if (pct != lastPercent || written - lastTextAt >= TEXT_REFRESH_BYTES) {
+                                lastPercent = pct
+                                lastTextAt = written
+                                onProgress(pct, written)
                             }
                         }
                     }

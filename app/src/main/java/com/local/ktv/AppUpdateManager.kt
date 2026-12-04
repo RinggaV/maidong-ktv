@@ -81,6 +81,13 @@ object AppUpdateManager {
     /** 单个地址的总轮次上限，防止极端情况下死循环。 */
     private const val MAX_ROUNDS_PER_URL = 60
 
+    /** 吞吐看门狗：窗口内低于该速度就判定连接假死，换下一个地址。 */
+    private const val MIN_SPEED_BPS = 16L * 1024
+    private const val SPEED_WINDOW_MS = 15_000L
+
+    /** 低速/假死连接：直接换源，不在同一个连接上重试。 */
+    private class SlowLinkException(message: String) : IllegalStateException(message)
+
     data class Release(
         val version: String,
         val versionCode: Int,
@@ -293,6 +300,10 @@ object AppUpdateManager {
                     val after = if (dest.exists()) dest.length() else 0L
                     val gained = after - before
                     Log.w(TAG, "mirror $host round $rounds failed, +$gained bytes: ${error.message}")
+                    if (error is SlowLinkException) {
+                        MiliLog.warn("UPDATE 换源 host=$host ${error.message}")
+                        break
+                    }
                     if (gained > 0) {
                         // **有进展就不算失败**：弱网/代理常在几 MB 处掐断连接，
                         // 直接换源会白白丢掉已下的部分，继续从断点续传才是对的。
@@ -352,6 +363,9 @@ object AppUpdateManager {
             val total = if (code == 206 && bodyLength > 0) offset + bodyLength else bodyLength
             var written = offset
             var lastPercent = -1
+            var windowStart = System.currentTimeMillis()
+            var windowBytes = 0L
+            var firstWindow = true
             connection.inputStream.buffered(256 * 1024).use { input ->
                 FileOutputStream(dest, offset > 0).use { raw ->
                     BufferedOutputStream(raw, 256 * 1024).use { output ->
@@ -361,6 +375,23 @@ object AppUpdateManager {
                             if (count < 0) break
                             output.write(buffer, 0, count)
                             written += count
+                            windowBytes += count
+
+                            val now = System.currentTimeMillis()
+                            if (now - windowStart >= SPEED_WINDOW_MS) {
+                                val elapsed = (now - windowStart).coerceAtLeast(1L)
+                                val bps = windowBytes * 1000 / elapsed
+                                // 第一个窗口算预热（建连 + 起步慢），不计入判定
+                                if (!firstWindow && bps < MIN_SPEED_BPS) {
+                                    throw SlowLinkException(
+                                        "下载速度过低 ${bps / 1024}KB/s（<16KB/s）",
+                                    )
+                                }
+                                firstWindow = false
+                                windowStart = now
+                                windowBytes = 0L
+                            }
+
                             if (total > 0) {
                                 val pct = (written * 100 / total).toInt().coerceIn(0, 100)
                                 if (pct != lastPercent) {
