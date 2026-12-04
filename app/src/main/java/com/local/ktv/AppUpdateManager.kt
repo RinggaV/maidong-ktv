@@ -75,8 +75,11 @@ object AppUpdateManager {
     /** 下载 APK 前保留的余量。 */
     private const val MIN_FREE_MARGIN = 32L * 1024 * 1024
 
-    /** 单个地址最多试几次（失败后换下一个镜像）。 */
-    private const val ATTEMPTS_PER_URL = 2
+    /** 单个地址**连续无进展**的最大尝试次数（有进展的重试不计入，见 downloadFromMirrors）。 */
+    private const val ATTEMPTS_PER_URL = 3
+
+    /** 单个地址的总轮次上限，防止极端情况下死循环。 */
+    private const val MAX_ROUNDS_PER_URL = 60
 
     data class Release(
         val version: String,
@@ -125,7 +128,13 @@ object AppUpdateManager {
                 val partial = File(directory, "$name.download")
                 ensureSpace(directory, release.size, progress)
                 downloadFromMirrors(release.apkUrls, partial, release.size, progress)
-                verify(activity, partial, release)
+                try {
+                    verify(activity, partial, release)
+                } catch (error: Throwable) {
+                    // 坏包必须删掉：否则下次会「复用已下载」再失败一次
+                    runCatching { partial.delete() }
+                    throw error
+                }
                 target.delete()
                 require(partial.renameTo(target)) { "无法保存安装包" }
                 MiliLog.info(
@@ -263,22 +272,42 @@ object AppUpdateManager {
         onProgress: (Int) -> Unit,
     ) {
         if (urls.isEmpty()) error("没有可用的下载地址")
+        if (expectedSize > 0 && dest.exists() && dest.length() == expectedSize) {
+            MiliLog.info("UPDATE 复用已下载的安装包 ${dest.length() / 1048576}MB")
+            return
+        }
         var lastError: Throwable? = null
         for (url in urls) {
             val host = hostOf(url)
-            repeat(ATTEMPTS_PER_URL) { attempt ->
+            var stalled = 0
+            var rounds = 0
+            while (stalled < ATTEMPTS_PER_URL && rounds < MAX_ROUNDS_PER_URL) {
+                rounds++
+                val before = if (dest.exists()) dest.length() else 0L
                 try {
                     downloadOnce(url, dest, expectedSize, onProgress)
                     MiliLog.info("UPDATE 镜像成功 host=$host size=${dest.length() / 1048576}MB")
                     return
                 } catch (error: Throwable) {
                     lastError = error
-                    Log.w(TAG, "mirror $host attempt ${attempt + 1} failed: ${error.message}")
+                    val after = if (dest.exists()) dest.length() else 0L
+                    val gained = after - before
+                    Log.w(TAG, "mirror $host round $rounds failed, +$gained bytes: ${error.message}")
+                    if (gained > 0) {
+                        // **有进展就不算失败**：弱网/代理常在几 MB 处掐断连接，
+                        // 直接换源会白白丢掉已下的部分，继续从断点续传才是对的。
+                        MiliLog.warn(
+                            "UPDATE 断点续传 host=$host at ${after / 1048576}MB " +
+                                "(${error.javaClass.simpleName})",
+                        )
+                        continue
+                    }
+                    stalled++
                     MiliLog.warn(
-                        "UPDATE 镜像失败 host=$host attempt=${attempt + 1} " +
+                        "UPDATE 镜像失败 host=$host attempt=$stalled " +
                             "${error.javaClass.simpleName}: ${error.message}",
                     )
-                    Thread.sleep(800L)
+                    Thread.sleep(800L * stalled)
                 }
             }
         }
@@ -298,7 +327,7 @@ object AppUpdateManager {
         onProgress: (Int) -> Unit,
     ) {
         var offset = if (dest.exists()) dest.length() else 0L
-        if (expectedSize > 0 && offset >= expectedSize) {
+        if (expectedSize > 0 && offset > expectedSize) {
             dest.delete()
             offset = 0L
         }
