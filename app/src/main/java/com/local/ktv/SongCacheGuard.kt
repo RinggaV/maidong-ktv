@@ -1,0 +1,197 @@
+package com.local.ktv
+
+import android.util.Log
+import java.io.File
+import java.util.Locale
+
+/**
+ * 歌曲缓存（公放曲库）的空间管家 —— 面向**低存储空间的老设备**。
+ *
+ * 背景：老盒子常见 8GB 存储，曲库本体就要 ~1GB，再加上按需下载的歌曲（每首 30~80MB），
+ * 空间一旦吃紧就会出现「下载到一半 ENOSPC / 曲库更新失败 / 点歌没反应」。
+ * 本类把这些场景收敛成三件事：
+ *
+ * 1. **下载前预留**：[hasRoomForNewSong] 要求「可用空间 - 预留空间」至少还剩一首歌的预算；
+ *    不够就由 [makeRoomForNewSong] 按**最近使用时间**淘汰最久没唱的缓存（真听过的歌不会被误删）。
+ * 2. **低于预留就回收**：[enforceReserve] 供「下载完成 / 切换设置」时调用，把空间拉回预留线以上。
+ * 3. **启动清残留**：[cleanupLeftovers] 只清 `.download` / `.tmp` / `.decrypted` 这类**中间文件**
+ *    —— 崩溃或断电后它们会静默占掉数百 MB，而清理它们对使用没有任何影响。
+ *
+ * ⚠️ 三条硬约束（见 AGENTS.md「本地歌曲缓存 = 公放曲库，绝不能整目录清空」）：
+ * - 正在播放的歌、已点清单里的歌（[protectedProvider]）**永不删除**；
+ * - 最近 15 分钟内落盘的文件不参与淘汰（可能是正在写入的下载）；
+ * - 只删「能确认属于缓存」的媒体文件及其同名 sidecar，不碰任何目录。
+ */
+object SongCacheGuard {
+    private const val TAG = "SongCache"
+
+    /** 单曲下载预算：KTV 的 TS 普遍 30~80MB，取 96MB 作为「还能再下一首」的保守值。 */
+    const val SONG_BUDGET_BYTES = 96L * 1024 * 1024
+
+    /** 15 分钟内写过的文件视为「正在写盘」，不参与淘汰。 */
+    private const val RECENT_GRACE_MS = 15 * 60 * 1000L
+
+    /** 未完成下载的残留文件，超过这个时长才清理（短时间内的断点仍可续传）。 */
+    private const val STALE_PARTIAL_MS = 24 * 60 * 60 * 1000L
+
+    /** 解密中间文件的保护窗口（finalizeDownload 里会短暂存在）。 */
+    private const val DECRYPTED_GRACE_MS = 10 * 60 * 1000L
+
+    /** 是否为「未完成的中间文件」（不参与播放，也不计入缓存歌曲数）。 */
+    private val PARTIAL_SUFFIXES = arrayOf(".download", ".tmp", ".decrypted")
+
+    /** 播放器/歌词的同名附属文件，删歌时一并清掉，否则会留下碎片。 */
+    private val SIDECAR_SUFFIXES = arrayOf(".original", ".accompany", ".lrc", ".decrypted", ".download", ".tmp")
+
+    @Volatile var autoDelete: Boolean = true
+    @Volatile var reserveBytes: Long = 1024L * 1024 * 1024
+
+    /** 受保护的文件名（正在播 / 已点清单），由 MainActivity 注入。 */
+    @Volatile var protectedProvider: () -> Set<String> = { emptySet() }
+
+    /** 淘汰回调：把被删掉的文件名交给上层，用于同步清掉 `Song.path` 与下载记录。 */
+    @Volatile var evictedListener: ((List<String>) -> Unit)? = null
+
+    fun cacheDir(): File = AppPaths.cloudSongsDir
+
+    fun freeBytes(): Long = runCatching { cacheDir().usableSpace }.getOrDefault(0L)
+
+    /** 目录内全部文件（含未完成的中间文件）。 */
+    fun allFiles(): List<File> = runCatching {
+        cacheDir().listFiles()?.filter { it.isFile }.orEmpty()
+    }.getOrDefault(emptyList())
+
+    /** 可作为播放源的媒体文件（排除 `.download` / `.tmp` / `.decrypted`）。 */
+    fun cachedFiles(): List<File> = allFiles().filter { file ->
+        PARTIAL_SUFFIXES.none { file.name.endsWith(it, ignoreCase = true) }
+    }
+
+    fun cachedCount(): Int = cachedFiles().size
+
+    fun cachedBytes(): Long {
+        var total = 0L
+        cachedFiles().forEach { total += it.length() }
+        return total
+    }
+
+    /** 「可用空间」扣掉预留后，是否还够再下一首歌。 */
+    fun hasRoomForNewSong(): Boolean = freeBytes() - reserveBytes >= SONG_BUDGET_BYTES
+
+    /** 下载前的空间不足提示文案（带上可用/预留，现场一眼能判断是空间还是网络问题）。 */
+    fun roomFailureText(): String = "存储空间不足（可用 ${mb(freeBytes())}，需保留 ${mb(reserveBytes)}）" +
+        if (!autoDelete) "，可在设置中开启「自动删歌」" else "，请先清理设备空间"
+
+    /**
+     * 腾出「预留空间 + 一首歌」的预算。
+     * @return 实际删除的文件数
+     */
+    fun makeRoomForNewSong(reason: String): Int = evictUntil(reserveBytes + SONG_BUDGET_BYTES, reason)
+
+    /** 把可用空间拉回到预留线以上。 */
+    fun enforceReserve(reason: String = "低于预留空间"): Int = evictUntil(reserveBytes, reason)
+
+    /**
+     * 确保至少 [bytes] 可用（不足时按最久未使用淘汰）。
+     *
+     * 用于「下载完成后还要再写一份等大文件」的场景（TS 解密），
+     * 否则低空间设备会卡在解密这步失败，而界面上只显示一句含糊的下载失败。
+     * @return 是否已达标
+     */
+    fun ensureFreeAtLeast(bytes: Long, reason: String = "空间不足"): Boolean {
+        if (freeBytes() >= bytes) return true
+        evictUntil(bytes, reason)
+        return freeBytes() >= bytes
+    }
+
+    /**
+     * 按**最久未使用**顺序删除缓存，直到可用空间达到 [targetFreeBytes]。
+     *
+     * 淘汰顺序取 `File.lastModified()`：`playLocalFile()` 每次真正播放都会刷新它，
+     * 所以「最近唱过的歌」天然排在后面，不会出现「刚唱过就被删」。
+     *
+     * @return 实际删除的文件数
+     */
+    fun evictUntil(targetFreeBytes: Long, reason: String = "空间不足"): Int {
+        if (!autoDelete) return 0
+        if (freeBytes() >= targetFreeBytes) return 0
+        val protectedNames = runCatching { protectedProvider() }.getOrDefault(emptySet())
+        val now = System.currentTimeMillis()
+        val candidates = cachedFiles()
+            .filter { it.name !in protectedNames }
+            .filter { now - it.lastModified() > RECENT_GRACE_MS }
+            .sortedBy { it.lastModified() }
+
+        val removed = ArrayList<String>()
+        for (file in candidates) {
+            if (freeBytes() >= targetFreeBytes) break
+            deleteSongFile(file)
+            if (!file.exists()) removed += file.name
+        }
+        if (removed.isNotEmpty()) {
+            // 删完再算一次：usableSpace 是唯一可靠的「真的腾出来了」判据。
+            Log.i(TAG, "evicted ${removed.size} cached song(s) for $reason, free=${mb(freeBytes())}")
+            MiliLog.notice(
+                "CACHE 清理 reason=$reason 删除=${removed.size}首 " +
+                    "剩余=${cachedCount()}首/${mb(cachedBytes())} 可用=${mb(freeBytes())}",
+            )
+            runCatching { evictedListener?.invoke(removed) }
+        }
+        return removed.size
+    }
+
+    /**
+     * 启动清理：只删**中间文件**，不碰任何正常歌曲。
+     *
+     * - `.decrypted`：解密中间产物，正常流程会立即改名覆盖，残留说明上次被杀；
+     * - `.download` / `.tmp`：未完成下载，超过 [STALE_PARTIAL_MS] 即视为断点失效。
+     */
+    fun cleanupLeftovers(): Long {
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        allFiles().forEach { file ->
+            val name = file.name.lowercase(Locale.ROOT)
+            val stale = when {
+                name.endsWith(".decrypted") -> now - file.lastModified() > DECRYPTED_GRACE_MS
+                name.endsWith(".download") || name.endsWith(".tmp") ->
+                    now - file.lastModified() > STALE_PARTIAL_MS
+                else -> false
+            }
+            if (!stale) return@forEach
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) freed += size
+        }
+        if (freed > 0) {
+            Log.i(TAG, "cleaned ${freed / 1048576}MB of stale partial files")
+            MiliLog.notice("CACHE 启动清理残留 ${freed / 1048576}MB")
+        }
+        return freed
+    }
+
+    /** 单行统计，便于远程日志检索。 */
+    fun stats(): String = "缓存=${cachedCount()}首/${mb(cachedBytes())} " +
+        "可用=${mb(freeBytes())} 预留=${mb(reserveBytes)} auto=${if (autoDelete) 1 else 0}"
+
+    /** 删一首歌及其同名 sidecar（`xxx.original.ts` / `xxx.lrc` 等）。 */
+    private fun deleteSongFile(file: File) {
+        val dir = file.parentFile
+        val base = file.name.substringBeforeLast('.')
+        if (dir != null && base.isNotEmpty()) {
+            dir.listFiles()?.forEach { sibling ->
+                if (!sibling.isFile || sibling.name == file.name) return@forEach
+                if (!sibling.name.startsWith("$base.", ignoreCase = true)) return@forEach
+                // 只认 `xxx.<sidecar>.<ext>`：这样 `123.ts` 不会误删同前缀的 `1234.ts`。
+                val rest = sibling.name.substring(base.length + 1).lowercase(Locale.ROOT)
+                val sidecar = SIDECAR_SUFFIXES.any { rest.startsWith(it.removePrefix(".")) }
+                if (sidecar) {
+                    SongFileValidator.forget(sibling)
+                    runCatching { sibling.delete() }
+                }
+            }
+        }
+        SongFileValidator.forget(file)
+        runCatching { file.delete() }
+    }
+
+    private fun mb(bytes: Long): String =
+        String.format(Locale.ROOT, "%.1fMB", bytes / 1024.0 / 1024.0)
+}

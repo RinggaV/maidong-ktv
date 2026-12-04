@@ -11,11 +11,19 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** Gitea Release based in-app updater. */
+/**
+ * 基于 GitHub Release 的 App 内更新。
+ *
+ * 仓库：`RinggaV/maidong-ktv`（fork 主仓，CI 由 InstaBox 构建并发布 Release）。
+ * `/releases/latest` 只返回**非预发布、非草稿**的最新 Release，所以 CI 的滚动构建
+ * （`ci-apk` 预发布）不会污染更新通道。
+ *
+ * ⚠️ GitHub 要求请求带 `User-Agent`（[getText] 已设置）；未认证接口限流为每 IP 60 次/小时，
+ * 门店多条设备同出口 IP 时可能偶发 403，界面按「检查失败」处理即可，不影响播放。
+ */
 object AppUpdateManager {
     private const val LATEST_RELEASE_API =
-        "http://ck.ac19.cn:6699/api/v1/repos/admin/maidong-ktv/releases/latest"
-    private const val PUBLIC_GITEA_BASE = "http://ck.ac19.cn:6699"
+        "https://api.github.com/repos/RinggaV/maidong-ktv/releases/latest"
 
     data class Release(
         val version: String,
@@ -38,7 +46,7 @@ object AppUpdateManager {
                     for (index in 0 until assets.length()) {
                         val asset = assets.optJSONObject(index) ?: continue
                         val name = asset.optString("name")
-                        val url = normalizeAssetUrl(asset.optString("browser_download_url"))
+                        val url = asset.optString("browser_download_url")
                         if (name.endsWith(".apk", ignoreCase = true) || url.contains(".apk", ignoreCase = true)) {
                             apkName = name.ifBlank { "maidong-ktv-$version.apk" }
                             apkUrl = url
@@ -55,7 +63,7 @@ object AppUpdateManager {
                     apkName = apkName,
                 )
             })
-        }, "gitea-update-check").start()
+        }, "update-check").start()
     }
 
     fun download(
@@ -106,7 +114,7 @@ object AppUpdateManager {
                 require(partial.renameTo(target)) { "无法保存安装包" }
                 target
             })
-        }, "gitea-update-download").start()
+        }, "update-download").start()
     }
 
     /**
@@ -141,24 +149,13 @@ object AppUpdateManager {
         return 0
     }
 
-    /**
-     * Gitea 的 ROOT_URL 若配置为内网地址 (如 http://172.18.20.4:3000),
-     * 其 Release 附件的 browser_download_url 也是内网 IP, 外网设备不可达。
-     * 这里统一把私有网段地址重写到公网域名 (爱快端口映射 6699 -> 容器 3000),
-     * 使任意网络环境下的设备都能完成在线更新。
-     */
-    private fun normalizeAssetUrl(url: String): String {
-        if (url.isBlank()) return url
-        return Regex("http://(?:172\\.(?:1[6-9]|2[0-9]|3[01])|192\\.168|10)\\.\\d{1,3}\\.\\d{1,3}(?::\\d+)?")
-            .replace(url, PUBLIC_GITEA_BASE)
-    }
-
     private fun getText(url: String): String {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
             instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept", "application/vnd.github+json")
+            // GitHub API 对**缺少 User-Agent** 的请求直接 403，这一行不能删。
             setRequestProperty("User-Agent", "MaidongKTV/${BuildConfig.VERSION_NAME}")
         }
         return try {

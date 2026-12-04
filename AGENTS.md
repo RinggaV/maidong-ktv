@@ -354,6 +354,37 @@ $BT/apksigner verify 目标名.apk
   「取消随机续播、进入空闲态」分支 → **按钮按了完全没反应**（用户报「公放时切歌失效」）。
   约定：**任何"清理缓存"的改动都必须先确认它会删掉哪些目录**；要清理就只删**能证明有问题**的
   文件（见上条），**永远不要动用户已下载的正常歌曲**。
+- **⚠️ 低存储空间（老设备）统一走 `SongCacheGuard`**（v1.6.0）：
+  8GB 的老盒子「曲库 1GB + 缓存若干」很容易把空间吃光，历史上表现为「下载到一半失败 /
+  曲库更新 ENOSPC / 点歌没反应」。现在**所有空间判断与淘汰只允许走 `SongCacheGuard`**，
+  不要在别处另写一套 `usableSpace` 比较或 `listFiles().delete()`：
+  1. **语义**：`free - reserve >= SONG_BUDGET_BYTES(96MB)` 才允许下载新歌；
+     低于预留线由 `enforceReserve()` 回收。`reserveBytes`/`autoDelete` 由
+     `MainActivity.applyStoragePolicy()` 在 `loadStateFromStore()`/`saveState()` 时注入，
+     不要在别处改这两个字段。
+  2. **淘汰顺序 = 最久未使用**：取 `File.lastModified()`，而 `playLocalFile()` 每次真正播放都会
+     `setLastModified(now)` —— **这条必须保住**，否则「常唱的歌」会被当成旧文件删掉。
+     另外两条硬保护：`protectedProvider`（正在播 + 已点清单）永不删；15 分钟内落盘的文件不参与淘汰
+     （可能是正在写入的下载）。
+  3. **启动清理只清中间文件**：`.download` / `.tmp`（>24h）/`.decrypted`（>10min）。
+     崩溃或断电后它们会静默占掉几百 MB，清理对使用零影响。**绝不清正常歌曲**。
+  4. **曲库下载按空间自适应**（`MuseDbSync.planSpace`）：压缩包约 430MB、解压后约 965MB。
+     - 可用 ≥ 压缩包 + 解压后 + 256MB → 先落 `.gz`、校验后再解压（保留旧库可回退），峰值 ≈2.36GB；
+     - 可用 ≥ 解压后 + 256MB → **边下边解压**（不落 `.gz`），峰值 ≈1.93GB；
+     - 可用 + 旧库 ≥ 解压后 + 256MB → 边下边解压，**先删旧库**，峰值 ≈0.97GB；
+     - 更低 → 先回收歌曲缓存（曲库是必需品，缓存可重下）再判断，仍不够就**直接报错**，
+       绝不白下 430MB 再失败。
+     ⚠️ 不要退回「无条件先下 `.gz`」：低空间设备会在这里直接失败，而这一步以前是隐性的。
+  5. **写盘护栏**：下载/解压每 64MB 校验一次剩余空间，<32MB 立即中止（别把系统分区写到 0）。
+  6. **安装中途被杀要能恢复**：`DatabaseBootstrapper.recoverStaleFiles()` 在
+     `library.muse.open()` **之前**调用 —— 正式库缺失时用 `.backup` 还原，
+     正式库存在才删 `.backup`/`.download`/`.gz.download`。
+  7. **TS 解密前要预留等大空间**：解密会写一份同尺寸临时文件，低空间设备必须
+     `SongCacheGuard.ensureFreeAtLeast(len + 32MB)` 之后再解密，否则一定失败且界面只剩一句
+     「下载失败」。
+  8. 现场排查看这几行：`CACHE 清理 ...`（谁被删/剩多少）、`CACHE 启动清理残留`、
+     `DB-RECOVER ...`、`MUSE-DB install OK ... mode=gz|stream dropOld=...`、
+     `DL-NO-SPACE` / `DL-NO-SPACE-DECRYPT`、`HEALTH ... cache=N首/XMB reserve=...`。
 - **⚠️ 主线程禁止网络 I/O**：`SongApiClient.getSongDownloadUrl` 的主线程分支只允许走
   本地 DB 兜底（`fetchFromDb`）。1.4.7 曾在该分支先调 `resolveNatively()` ——
   原生兜底最多 7 个源 × 8 秒超时，一旦有主线程调用者就会**卡死 UI 到 ANR**。

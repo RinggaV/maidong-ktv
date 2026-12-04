@@ -66,6 +66,43 @@ object DatabaseBootstrapper {
         versionFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
 
+    /**
+     * 启动时修复/清理曲库目录的残留文件（**必须在打开曲库之前调用**）。
+     *
+     * 安装曲库是「旧库改名 .backup → 新库改名正式库 → 删 .backup」三步，
+     * 断电/被杀可能停在中间：
+     * - 正式库缺失、`.backup` 存在 → 把 `.backup` 改回来（否则 App 会白下 430MB 重装）；
+     * - 正式库存在 → `.backup` / `.download` / `.gz.download` 都是可丢弃的残留，直接删。
+     *
+     * @return 处理结果（单行，便于远程日志检索）
+     */
+    @Synchronized
+    fun recoverStaleFiles(): String {
+        val db = MuseDatabase.defaultDbFile()
+        val dir = db.parentFile ?: return "no-dir"
+        val tmp = File(dir, "${db.name}.download")
+        val backup = File(dir, "${db.name}.backup")
+        val gz = File(dir, "${db.name}.gz.download")
+        var note = "clean"
+        if (!db.exists() && backup.exists()) {
+            note = if (backup.renameTo(db)) "restored-backup" else "restore-failed"
+            MiliLog.warn("DB-RECOVER 正式库缺失，尝试用 .backup 恢复：$note")
+        }
+        if (db.exists()) {
+            var freed = 0L
+            listOf(backup, tmp, gz).forEach { file ->
+                if (!file.exists()) return@forEach
+                val size = file.length()
+                if (runCatching { file.delete() }.getOrDefault(false)) freed += size
+            }
+            if (freed > 0) {
+                note = "$note, freed=${formatSize(freed)}"
+                MiliLog.notice("DB-RECOVER 清理曲库残留 ${formatSize(freed)}")
+            }
+        }
+        return note
+    }
+
     /** 下载曲库：仅官方 Muse 同步源；成功后记录同步时间(重置 30 天时效)。 */
     fun download(onProgress: (Int, String?) -> Unit): Result<File> {
         return runCatching {
@@ -85,7 +122,7 @@ object DatabaseBootstrapper {
 
     private fun isNoSpaceError(error: Throwable?): Boolean = generateSequence(error) { it.cause }
         .mapNotNull { it.message?.lowercase(Locale.ROOT) }
-        .any { "enospc" in it || "no space left" in it }
+        .any { "enospc" in it || "no space left" in it || "空间不足" in it || "空间紧张" in it }
 
     private fun readableError(error: Throwable): Throwable {
         val target = MuseDatabase.defaultDbFile()
@@ -95,7 +132,7 @@ object DatabaseBootstrapper {
             .take(5)
             .joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message}" }
         val diagnose = runCatching { AppPaths.diagnose() }.getOrDefault("(diagnose failed)")
-        MiliLog.warn("DB-SYNC download failed | $chain | $diagnose")
+        MiliLog.warn("DB-SYNC download failed | $chain | $diagnose | ${SongCacheGuard.stats()}")
         Log.w(TAG, "Database download failed: $chain | $diagnose")
 
         if (isNoSpaceError(error)) {
@@ -104,10 +141,14 @@ object DatabaseBootstrapper {
             // 用真实写入探针区分"真的写不进去" vs "其实能写"。
             val probe = runCatching { AppPaths.probeWrite(target.parentFile!!) }.getOrDefault("?")
             return IllegalStateException(
-                "曲库写入被系统拒绝（探针 $probe，可用 ${formatSize(free)}）\n原始错误：$chain",
+                "曲库写入被系统拒绝（探针 $probe，可用 ${formatSize(free)}，" +
+                    "${SongCacheGuard.stats()}）\n原始错误：$chain",
                 error,
             )
         }
-        return IllegalStateException("曲库下载失败：$chain（可用 ${formatSize(free)}）", error)
+        return IllegalStateException(
+            "曲库下载失败：$chain（可用 ${formatSize(free)}，${SongCacheGuard.stats()}）",
+            error,
+        )
     }
 }

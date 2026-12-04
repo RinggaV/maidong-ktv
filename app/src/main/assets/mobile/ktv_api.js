@@ -1,7 +1,7 @@
 /**
  * KTV Song API - JS Hot Update Module
  * ====================================
- * 从 Gitea 热更新, App 无需发版即可修复 API 变更
+ * 从 GitHub 热更新, App 无需发版即可修复 API 变更
  *
  * ⚠️ 必须保持 ES5 语法(无 async/await、无 const/let、无箭头函数、无模板字符串):
  *    本脚本由 App 内 WebView 直接执行, 而低版本设备(Android 4.4 = Chromium 33)

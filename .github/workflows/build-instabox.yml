@@ -1,0 +1,238 @@
+# InstaBox CI：在 instabox 的沙箱池里构建 APK，产物只挂 Release 附件。
+#
+# 约定（与参考工程 Han1meViewer/build-instabox.yml 对齐）：
+#   1. `runs-on: instabox-medium` —— 不消耗 GitHub 托管 runner 分钟数；
+#   2. **不使用 actions/upload-artifact**（不产生 artifact，Actions 存储配额不占），
+#      产物一律以 Release 附件形式存放；
+#   3. **不产生 draft**：所有 `gh release create` 都不带 `--draft`；push 触发时只更新
+#      滚动预发布 `ci-apk`（不是版本发布），版本化 Release 只在手动派发且 publish=release 时创建；
+#   4. 保留 `lintVitalRelease`（本工程的 NewApi 闸门），**不要**用 `-x lintVitalRelease` 跳过 ——
+#      那道闸门专防「老设备一打开就闪退」，跳过等于放弃质量门。
+#
+# 推送触发：build → 更新 ci-apk 预发布（滚动覆盖同名附件）
+# 手动触发：可选 release（版本化 v<versionName>）/ debug（debug-latest 预发布）
+name: Build (instabox)
+
+on:
+  push:
+    branches: [ master, main ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      # 刻意用 choice（字符串）而不是 boolean：实测 API 派发的 boolean input 会被丢掉。
+      build_type:
+        description: '构建类型'
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      publish:
+        description: '发布到（ci=滚动 ci-apk 预发布；release=版本化 Release，需人工确认）'
+        type: choice
+        options:
+          - ci
+          - release
+        default: ci
+      release_notes:
+        description: 'Release 说明（留空自动生成）'
+        type: string
+        default: ''
+
+concurrency:
+  group: build-instabox-${{ github.ref }}-${{ inputs.build_type || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: instabox-medium
+    timeout-minutes: 110
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 工程是 AGP 8.2.2 + JavaVersion.VERSION_17，用 JDK 17（不要用 21，避免字节码/工具链漂移）。
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # 依赖 + transforms + build-cache 一起缓存：首跑后依赖解析那段时间基本消失。
+      - name: Setup Gradle (dependency + build cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          gradle-home-cache-cleanup: true
+
+      - name: Ensure Android SDK
+        run: |
+          set -euo pipefail
+          # 镜像里通常有 /usr/local/lib/android/sdk，但不保证 sdkmanager 在 PATH 里，
+          # 所以不能只判断目录存在，必须真的定位到 sdkmanager 可执行文件。
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="$SDK"
+          export ANDROID_SDK_ROOT="$SDK"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          # 本工程 compileSdk 35，AGP 8.2.2 默认 build-tools 34.0.0
+          if [ -d "$SDK/platforms/android-35" ] && [ -d "$SDK/build-tools/34.0.0" ]; then
+            echo "[sdk] platforms/android-35 + build-tools/34.0.0 already present, skip"
+            exit 0
+          fi
+
+          SDKM=""
+          for c in "$(command -v sdkmanager 2>/dev/null || true)" \
+                   "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+                   "$SDK/cmdline-tools/bin/sdkmanager"; do
+            if [ -n "$c" ] && [ -x "$c" ]; then SDKM="$c"; break; fi
+          done
+          if [ -z "$SDKM" ]; then
+            echo "[sdk] sdkmanager not found, downloading cmdline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+            unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
+            if [ -d "$SDK/cmdline-tools/cmdline-tools" ]; then
+              rm -rf "$SDK/cmdline-tools/latest"
+              mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+            fi
+            SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "[sdk] sdkmanager=$SDKM"
+          echo "$(dirname "$SDKM")" >> "$GITHUB_PATH"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-35" "build-tools;34.0.0" >/dev/null
+          ls "$SDK/platforms"
+
+      # keystore 不在仓库里（签名密钥绝不入库），由 CI Secret 提供。
+      # 缺少 Secret 时不中断构建：app/build.gradle 会退回 debug 签名，
+      # 产物只可用于测试（不能覆盖安装正式包）。
+      - name: Decode keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KTV_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KTV_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KTV_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KTV_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "[sign] 未配置 KTV_KEYSTORE_BASE64，release 将退回 debug 签名（仅供测试）"
+            exit 0
+          fi
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/ktv_keystore.jks"
+          {
+            echo "KTV_KEYSTORE_PATH=$HOME/.android/ktv_keystore.jks"
+            echo "KTV_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD:-123456}"
+            echo "KTV_KEY_ALIAS=${KEY_ALIAS:-ktv}"
+            echo "KTV_KEY_PASSWORD=${KEY_PASSWORD:-123456}"
+          } >> "$GITHUB_ENV"
+          echo "[sign] keystore decoded -> $HOME/.android/ktv_keystore.jks"
+
+      # 仓库里的 gradlew 可能是 CRLF 行尾，Linux 上直接执行会报
+      # "cannot execute: required file not found"，必须先转成 LF。
+      - name: Grant execute permission
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Resolve version
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -E 'versionName "' app/build.gradle | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          CODE=$(grep -E '^[[:space:]]*versionCode ' app/build.gradle | head -1 | grep -oE '[0-9]+')
+          if [ -z "$VERSION" ]; then echo "[version] 无法从 app/build.gradle 解析 versionName" >&2; exit 1; fi
+          echo "KTV_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "KTV_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "[version] VERSION=$VERSION CODE=$CODE"
+
+      - name: Write release notes
+        env:
+          NOTES: ${{ inputs.release_notes }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NOTES:-}" ]; then
+            printf '%s' "$NOTES" > "$RUNNER_TEMP/release-notes.md"
+          else
+            printf 'CI 构建 %s（versionCode %s）\n\n- 提交：%s\n- 构建机：instabox-medium\n' \
+              "$KTV_VERSION" "$KTV_VERSION_CODE" "${SHA:0:7}" > "$RUNNER_TEMP/release-notes.md"
+          fi
+
+      # 默认跳过 R8？不行：release 必须保留 minify（体积/兼容性都依赖它）。
+      # 这里只加速 Gradle 本身（4g 堆、in-process kotlin、并行、build-cache）。
+      - name: Build APK
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+        run: |
+          set -euo pipefail
+          TASK="assembleRelease"
+          if [ "$BUILD_TYPE" = "debug" ]; then TASK="assembleDebug"; fi
+          ./gradlew --no-daemon --console=plain \
+            --parallel --build-cache --max-workers=4 \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.vfs.watch=false \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            "$TASK"
+          shopt -s nullglob
+          SRC=()
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            SRC=(app/build/outputs/apk/debug/*.apk)
+          else
+            SRC=(app/build/outputs/apk/release/*.apk)
+          fi
+          if [ ${#SRC[@]} -eq 0 ]; then echo "[build] 没有找到 APK" >&2; exit 1; fi
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            OUT="maidong-ktv-V${KTV_VERSION}-debug.apk"
+          else
+            OUT="maidong-ktv-V${KTV_VERSION}-release.apk"
+          fi
+          cp "${SRC[0]}" "$RUNNER_TEMP/$OUT"
+          echo "KTV_APK=$RUNNER_TEMP/$OUT" >> "$GITHUB_ENV"
+          ls -l "$RUNNER_TEMP/$OUT"
+
+      # ---------- 发布（只挂 Release 附件，不用 upload-artifact） ----------
+      # push 触发 / publish=ci：滚动预发布 ci-apk（最近一次构建覆盖同名附件）
+      - name: Publish to rolling prerelease (ci-apk)
+        if: github.event_name == 'push' || inputs.publish == 'ci'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ci-apk"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --prerelease --title "CI 构建产物" \
+              --notes "由 build-instabox.yml 自动更新，最新一次见附件时间。"
+          fi
+          gh release upload "$TAG" "$KTV_APK" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "\(.name)  \(.size) bytes  \(.updatedAt)"'
+
+      # 手动 + publish=release：版本化 Release（tag = v<versionName>），供 App 内更新检查读取
+      - name: Publish versioned release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$KTV_VERSION"
+          TITLE="麦动KTV V$KTV_VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "[publish] $TAG 已存在，只覆盖附件"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$TAG" "$KTV_APK" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,assets \
+            --jq '"\(.tagName): " + ([.assets[].name] | join(", "))'

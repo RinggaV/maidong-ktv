@@ -228,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 健康快照：版本 / 在线 / 可用空间 / 曲库文件 —— 单行，便于按 HEALTH 检索。 */
+    /** 健康快照：版本 / 在线 / 可用空间 / 曲库文件 / 歌曲缓存 —— 单行，便于按 HEALTH 检索。 */
     private fun logHealthSnapshot() {
         runCatching {
             val db = AppPaths.databaseFile
@@ -237,6 +237,8 @@ class MainActivity : AppCompatActivity() {
                 "HEALTH ver=${BuildConfig.VERSION_NAME} online=${KtvNetworkMonitor.online}" +
                     " free=${String.format(Locale.ROOT, "%.2f", freeGb)}GB" +
                     " dbExist=${db.exists()} dbMB=${db.length() / 1024 / 1024}" +
+                    " cache=${SongCacheGuard.cachedCount()}首/${SongCacheGuard.cachedBytes() / 1024 / 1024}MB" +
+                    " reserve=${String.format(Locale.ROOT, "%.1f", reserveStorageGb)}GB" +
                     " root=${AppPaths.root.absolutePath}",
             )
         }
@@ -479,6 +481,12 @@ class MainActivity : AppCompatActivity() {
         }
         store.load()
         loadStateFromStore()
+        // 启动即做一次「缓存残留清理」：崩溃/断电留下的 .download/.tmp/.decrypted 会静默
+        // 占掉几百 MB（老设备上正是「莫名其妙空间不够」的来源），清理它们对使用零影响。
+        io.execute {
+            runCatching { SongCacheGuard.cleanupLeftovers() }
+                .onFailure { Log.w(TAG, "cleanup cache leftovers failed", it) }
+        }
         stateDatabase = KtvStateDatabase(applicationContext)
         if (clearDownloadsOnBoot) clearDownloadedFilesOnBoot()
         val restoredState = runCatching {
@@ -675,6 +683,13 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             var bootstrapError: Throwable? = null
             var usedOldDatabase = false
+
+            // 先修复上次安装中途被杀留下的残局（正式库缺失时用 .backup 恢复），
+            // 再清理 .download/.gz.download 这类残留 —— 必须在 open() 之前做，
+            // 否则会出现「库里没歌」或「白下 430MB 重装」。
+            val recovery = runCatching { DatabaseBootstrapper.recoverStaleFiles() }
+                .getOrDefault("failed")
+            Log.i(TAG, "database recovery: $recovery")
 
             // 先尝试打开本地曲库；仅当本地不可用或已过 30 天时效时才联网同步。
             var ok = library.muse.open()
@@ -5674,7 +5689,9 @@ class MainActivity : AppCompatActivity() {
             if (extraCallback != null) extraCallback.onDownloadStart(song)
             return
         }
-        if (!storageChecked && autoDeleteSongs && isBelowReservedStorage()) {
+        // 空间不够时先在后台按最久未使用淘汰缓存，再重试一次；
+        // 若清理后仍不够，下载层会给出「存储空间不足」的明确失败，而不是下到一半报错。
+        if (!storageChecked && autoDeleteSongs && !SongCacheGuard.hasRoomForNewSong()) {
             io.execute {
                 purgeColdDownloadedFiles()
                 main.post { downloadSong(song, extraCallback, storageChecked = true) }
@@ -9140,7 +9157,7 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(
                 R.drawable.ott_ic_data_upgrade,
                 "应用更新",
-                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：Gitea Release",
+                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：GitHub Release",
                 "检查更新",
             ) { checkAppUpdate(true) },
             SettingsEntry(R.drawable.ott_ic_about_us, "关于", actionText = "查看") { showAboutDialog() },
@@ -9186,7 +9203,7 @@ class MainActivity : AppCompatActivity() {
                     forceDatabaseSync()
                 },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
-                SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB") { showReserveStorageDialog() },
+                SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB（可用 ${formatSize(SongCacheGuard.freeBytes())}）") { showReserveStorageDialog() },
                 SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "当剩余存储空间低于预留空间时，自动删除最久未使用的歌曲", action = {
                     autoDeleteSongs = !autoDeleteSongs
                     saveState()
@@ -9224,13 +9241,14 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             val count = runCatching { library.muse.songCount() }.getOrDefault(0)
             val downloaded = runCatching { countDownloadedFiles() }.getOrDefault(0)
+            val cacheSize = formatSize(SongCacheGuard.cachedBytes())
             // 同步时效(30 天): 未到期不联网, 到期后才触发服务器同步。
             val syncText = DatabaseBootstrapper.syncStatusText()
             main.post {
                 if (activeSettingsAdapter === adapter) {
                     adapter.updateSubtitle(
                         "曲库",
-                        "数据库 $count 首  本地已下载 $downloaded 首  ·  ${DatabaseBootstrapper.SYNC_TTL_DAYS} 天同步: $syncText",
+                        "数据库 $count 首  本地缓存 $downloaded 首/$cacheSize  ·  ${DatabaseBootstrapper.SYNC_TTL_DAYS} 天同步: $syncText",
                     )
                 }
             }
@@ -9412,15 +9430,47 @@ class MainActivity : AppCompatActivity() {
         runCatching { stateDatabase.clearDownloads() }
     }
 
-    private fun isBelowReservedStorage(): Boolean {
-        val required = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
-        return downloadedSongDirectory().usableSpace < required
+    /**
+     * 把「预留空间 / 自动删歌 / 受保护歌曲」同步给 [SongCacheGuard]。
+     *
+     * 下载前的空间预检、曲库更新时的腾空间都走这个统一入口 —— 策略只有一处定义，
+     * 避免「下载层按一套规则删、设置页按另一套规则删」。
+     */
+    private fun applyStoragePolicy() {
+        SongCacheGuard.autoDelete = autoDeleteSongs
+        SongCacheGuard.reserveBytes = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
+        SongCacheGuard.protectedProvider = {
+            buildSet {
+                currentSong?.filename?.takeIf(String::isNotEmpty)?.let(::add)
+                orderQueue.orEmpty().mapNotNullTo(this) { it.filename?.takeIf(String::isNotEmpty) }
+            }
+        }
+        SongCacheGuard.evictedListener = { names ->
+            if (names.isNotEmpty()) {
+                // 淘汰后让内存里的 Song.path 失效，避免播放到已删除的文件再触发一次失败重试。
+                runCatching {
+                    val removed = HashSet(names)
+                    library.allSongs().forEach { song ->
+                        val filename = song.filename
+                        if (filename != null && removed.contains(filename)) {
+                            song.path = null
+                            if (::stateDatabase.isInitialized) {
+                                runCatching { stateDatabase.removeDownload(song) }
+                            }
+                        }
+                    }
+                }
+                Log.i(TAG, "cache evicted ${names.size} song(s): $names")
+            }
+        }
     }
+
+    private fun isBelowReservedStorage(): Boolean = SongCacheGuard.freeBytes() < SongCacheGuard.reserveBytes
 
     private fun enforceStorageReserve(showResult: Boolean = false) {
         if (!autoDeleteSongs || !isBelowReservedStorage()) return
         io.execute {
-            val deleted = purgeColdDownloadedFiles()
+            val deleted = SongCacheGuard.enforceReserve()
             val enough = !isBelowReservedStorage()
             if (showResult) main.post {
                 toast(
@@ -9432,29 +9482,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun purgeColdDownloadedFiles(): Int {
-        val required = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
-        val protectedNames = buildSet {
-            currentSong?.filename?.let(::add)
-            orderQueue.orEmpty().mapNotNullTo(this) { it.filename }
-        }
-        var deletedCount = 0
-        downloadedSongDirectory().listFiles().orEmpty()
-            .filter { it.isFile && it.name !in protectedNames && !it.name.endsWith(".download") }
-            .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
-            .forEach { file ->
-                if (downloadedSongDirectory().usableSpace >= required) return deletedCount
-                cleanupSidecars(file)
-                if (file.delete()) {
-                    deletedCount++
-                    library.allSongs().filter { it.filename == file.name }.forEach { song ->
-                        song.path = null
-                        runCatching { stateDatabase.removeDownload(song) }
-                    }
-                }
-            }
-        return deletedCount
-    }
+    /** 下载前腾空间：按「预留空间 + 一首歌预算」淘汰最久未使用的缓存。 */
+    private fun purgeColdDownloadedFiles(): Int = SongCacheGuard.makeRoomForNewSong("下载前")
 
     private fun confirmResetDatabase() {
         AlertDialog.Builder(this)
@@ -10682,6 +10711,7 @@ class MainActivity : AppCompatActivity() {
         store.tableBroadcastEnabled = tableBroadcastEnabled
         store.tableBroadcastSeconds = tableBroadcastSeconds
         store.tableBroadcastText = tableBroadcastText!!
+        applyStoragePolicy()
         val storeSnapshot = store.snapshotJson()
         runCatching { stateIo.execute { store.writeSnapshot(storeSnapshot) } }
         persistRuntimeState()
@@ -10752,6 +10782,8 @@ class MainActivity : AppCompatActivity() {
         tableBroadcastEnabled = store.tableBroadcastEnabled
         tableBroadcastSeconds = store.tableBroadcastSeconds
         tableBroadcastText = store.tableBroadcastText
+        // 预留空间/自动删歌的策略要在任何下载/淘汰发生之前交给 SongCacheGuard。
+        applyStoragePolicy()
     }
 
     private fun dp(value: Int): Int {

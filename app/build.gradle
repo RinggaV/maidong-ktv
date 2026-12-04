@@ -11,8 +11,8 @@ android {
         applicationId "com.local.ktv"
         minSdk 19
         targetSdk 25
-        versionCode 42
-        versionName "1.5.10"
+        versionCode 43
+        versionName "1.6.0"
         ndk {
             // 双 ABI 打包:兼容 64 位(Exynos 1580 等 arm64-v8a)与 32 位设备(极米 Play 超越版
             // 的 Amlogic 950X2/S905X2 采用 32 位 Android 用户态,必须包含 armeabi-v7a,否则
@@ -40,12 +40,20 @@ android {
     }
 
     // 签名配置:使用已有的 ktv_keystore.jks
+    //
+    // CI 上没有仓库外的 keystore，因此这里支持用环境变量覆盖（Gitea/GitHub Actions 的
+    // Secret 在构建时注入），默认值仍是本地仓库同级的 ktv_keystore.jks：
+    //   KTV_KEYSTORE_PATH / KTV_KEYSTORE_PASSWORD / KTV_KEY_ALIAS / KTV_KEY_PASSWORD
+    // 若 CI 没有提供 keystore，release 会退回 debug 签名（产物仅可用于测试，
+    // **不能覆盖安装正式包**），避免 CI 直接失败、也避免悄悄产出"看起来是正式包"的 APK。
+    def keystorePath = System.getenv("KTV_KEYSTORE_PATH") ?: "../../ktv_keystore.jks"
+    def releaseKeystore = file(keystorePath)
     signingConfigs {
         release {
-            storeFile file("../../ktv_keystore.jks")
-            storePassword "123456"
-            keyAlias "ktv"
-            keyPassword "123456"
+            storeFile releaseKeystore
+            storePassword System.getenv("KTV_KEYSTORE_PASSWORD") ?: "123456"
+            keyAlias System.getenv("KTV_KEY_ALIAS") ?: "ktv"
+            keyPassword System.getenv("KTV_KEY_PASSWORD") ?: "123456"
         }
     }
 
@@ -53,7 +61,12 @@ android {
         release {
             minifyEnabled true
             shrinkResources true
-            signingConfig signingConfigs.release
+            if (releaseKeystore.exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.warn("[maidong-ktv] keystore 不存在(${keystorePath})，release 退回 debug 签名：产物仅供测试，不能覆盖安装正式包")
+                signingConfig signingConfigs.debug
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {

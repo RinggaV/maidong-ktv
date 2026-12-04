@@ -105,6 +105,21 @@ object SongOkDownloadManager {
         }
         io.execute {
             try {
+                // 低空间设备的第一道闸门：先按「预留空间 + 一首歌预算」检查，
+                // 不够就按最久未使用淘汰缓存（正在播/已点的歌不会被删）。
+                // 仍然不够就**明确失败**——绝不能让下载跑到一半 ENOSPC，
+                // 那样既留下半截 .download 文件，又要用户重试一遍。
+                if (!SongCacheGuard.hasRoomForNewSong()) {
+                    SongCacheGuard.makeRoomForNewSong("下载前")
+                }
+                if (!SongCacheGuard.hasRoomForNewSong()) {
+                    pending.remove(key)
+                    val message = SongCacheGuard.roomFailureText()
+                    Log.w(TAG, "no space for ${song.title}: $message")
+                    MiliLog.warn("DL-NO-SPACE 编号=${songKey(song)} ${SongCacheGuard.stats()}")
+                    callback?.onDownloadFailed(song, message)
+                    return@execute
+                }
                 var url = buildDownloadUrl(song)
                 if (url.isEmpty()) {
                     // 首次下载偶发解析不到地址(JS 桥冷启动/节点瞬时抖动)。短暂退避后重试一次，
@@ -313,6 +328,20 @@ object SongOkDownloadManager {
                 return
             }
             if (TsDecryptor.isEncrypted(downloadedFile)) {
+                // 解密要写一份**等大**的临时文件：低空间设备上必须先把空间腾出来，
+                // 否则一定卡在这步失败（界面只会显示「下载失败」，现场很难判断原因）。
+                val decryptNeed = downloadedFile.length() + 32L * 1024 * 1024
+                if (!SongCacheGuard.ensureFreeAtLeast(decryptNeed, "歌曲解密")) {
+                    clearBrokenDownload(task, target)
+                    pending.remove(key)
+                    progress.remove(key)
+                    MiliLog.warn(
+                        "DL-NO-SPACE-DECRYPT ${song.title} need=${decryptNeed / 1048576}MB " +
+                            SongCacheGuard.stats(),
+                    )
+                    callback?.onDownloadFailed(song, "存储空间不足，无法保存歌曲")
+                    return
+                }
                 val decrypted = File(downloadedFile.parentFile, "${downloadedFile.name}.decrypted")
                 decrypted.delete()
                 val decryptedOk = TsDecryptor.decryptFile(downloadedFile, decrypted)
