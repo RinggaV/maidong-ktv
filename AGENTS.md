@@ -463,6 +463,16 @@ $BT/apksigner verify 目标名.apk
   有自己的静态服务器时，把基址插到 `MIRRORS` 最前面（放 `library.json` + `muse-slim.db.gz` 即可），
   无需改其它代码。
 
+- ⚠️ **`song_singer_relations(song_id)` 索引绝不能删**（2026-12-05 事故）：
+  song 列表投影里有一句 `(SELECT group_concat(sg.name,'、') ... WHERE ssr.song_id = s.id)`，
+  缺这个索引就变成「每取一首歌全表扫 78.6 万行」。主机上搜索 2.49s→补索引 0.13s；
+  测试盒（Android 9）直接查库 90 秒不返回，点歌/搜索全部卡死。
+  `tools/slim_library.py` 的 `KEEP_INDEXES` 已包含 `ssr_song(song_id)` 与 `ps_song`，
+  且构建末尾会**强制自检关键索引**，缺一个直接失败。
+- ⚠️ **中低端盒子的 SQLite 规划器不会做 OR 多索引合并**：`(name_cap GLOB ? OR name_full GLOB ?)`
+  实测 53 秒（无匹配也要全表扫）。曲库已补 `ssr_song`，但**搜索本身仍慢**，
+  待改为「两条各自走索引的查询 + 内存归并」（见 1.6.8 计划）。
+
 ### App 内更新（update.json + 国内镜像，2026-12-04 起）
 
 旧实现直连 `api.github.com/.../releases/latest`：国内常常超时/限流（未认证 60 次/小时/IP），
