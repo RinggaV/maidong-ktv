@@ -137,29 +137,23 @@ jobs:
           cat gradle.properties
 
       # keystore 不在仓库里（签名密钥绝不入库），由 CI Secret 提供。
-      # 缺少 Secret 时不中断构建：app/build.gradle 会退回 debug 签名，
+      # 约定与参考工程 Han1meViewer 一致：base64 解码到 **$HOME/.android/keystore.jks**，
+      # app/build.gradle 就从这个固定路径读；密码/别名走 KEYSTORE_PASSWORD / KEY_ALIAS。
+      # 缺少 Secret 时不中断构建：build.gradle 会退回 debug 签名，
       # 产物只可用于测试（不能覆盖安装正式包）。
       - name: Decode keystore
         env:
-          KEYSTORE_B64: ${{ secrets.KTV_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KTV_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KTV_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KTV_KEY_PASSWORD }}
+          KEYSTORE: ${{ secrets.KEYSTORE_BASE64 || secrets.KTV_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_B64:-}" ]; then
-            echo "[sign] 未配置 KTV_KEYSTORE_BASE64，release 将退回 debug 签名（仅供测试）"
-            exit 0
+          if [ -n "${KEYSTORE:-}" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE" | base64 -d > "$HOME/.android/keystore.jks"
+            ls -l "$HOME/.android/keystore.jks"
+            echo "[sign] keystore decoded -> $HOME/.android/keystore.jks"
+          else
+            echo "[sign] 未配置 KEYSTORE_BASE64，release 将退回 debug 签名（仅供测试）"
           fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/ktv_keystore.jks"
-          {
-            echo "KTV_KEYSTORE_PATH=$HOME/.android/ktv_keystore.jks"
-            echo "KTV_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD:-123456}"
-            echo "KTV_KEY_ALIAS=${KEY_ALIAS:-ktv}"
-            echo "KTV_KEY_PASSWORD=${KEY_PASSWORD:-123456}"
-          } >> "$GITHUB_ENV"
-          echo "[sign] keystore decoded -> $HOME/.android/ktv_keystore.jks"
 
       # 仓库里的 gradlew 可能是 CRLF 行尾，Linux 上直接执行会报
       # "cannot execute: required file not found"，必须先转成 LF。
@@ -197,16 +191,25 @@ jobs:
       - name: Build APK
         env:
           BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          # 与参考工程一致：密码/别名由 Secret 注入，build.gradle 只认这两个环境变量。
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.KTV_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.KTV_KEY_ALIAS }}
         run: |
           set -euo pipefail
           TASK="assembleRelease"
-          if [ "$BUILD_TYPE" = "debug" ]; then TASK="assembleDebug"; fi
+          EXTRA=""
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            # debug 也用 release keystore 签：CI 的 debug keystore 每次构建都重新生成，
+            # 签名不一致会导致覆盖安装失败（applicationId 带 .qa，可与正式包共存）。
+            TASK="assembleDebug"
+            EXTRA="-PciDebugSigning=true"
+          fi
           ./gradlew --no-daemon --console=plain \
             --parallel --build-cache --max-workers=4 \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
             -Dorg.gradle.vfs.watch=false \
             -Pkotlin.compiler.execution.strategy=in-process \
-            "$TASK"
+            "$TASK" $EXTRA
           shopt -s nullglob
           SRC=()
           if [ "$BUILD_TYPE" = "debug" ]; then

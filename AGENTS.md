@@ -208,6 +208,27 @@ $BT/apksigner verify 目标名.apk
 - 密钥：`/home/zijun/dsh_data/maidongktv/ktv_keystore.jks`（仓库外，勿入库）
 - APK 命名约定：`麦动KTV-V<版本号>-release.apk`（对外发布）/ `maidong-ktv-<版本>-<改动说明>-双ABI-release.apk`（内部测试）
 
+### 签名约定（CI 与本地统一，2026-12-04 起）
+
+与参考工程 Han1meViewer 保持一致，**keystore 固定路径 + 环境变量取密码**，不再用自定义路径变量：
+
+| 项 | 约定 |
+|---|---|
+| keystore 路径 | `$HOME/.android/keystore.jks`（CI 由 Secret base64 解码到该路径） |
+| 密码 / 别名 | 环境变量 `KEYSTORE_PASSWORD` / `KEY_ALIAS` |
+| 回退 | `$HOME/.android/keystore.jks` 不存在时，用仓库同级 `../../ktv_keystore.jks`（Linux 构建机老约定），密码默认 `123456` / 别名 `ktv` |
+| 都找不到 | `release` 退回 debug 签名并 `logger.warn` —— 产物仅供测试，**不能覆盖安装正式包** |
+
+- GitHub Secrets（`RinggaV/maidong-ktv`）：`KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`
+  （旧名 `KTV_KEYSTORE_BASE64` / `KTV_KEYSTORE_PASSWORD` / `KTV_KEY_ALIAS` 也兼容读取）。
+- 生成：`base64 -w0 ktv_keystore.jks | gh secret set KEYSTORE_BASE64 --repo RinggaV/maidong-ktv`
+- ⚠️ **keystore 只存在 GitHub Secrets**，CI 只在一次性沙箱里临时解码，随沙箱销毁；
+  不要放到 InstaBox 实例的持久目录（实例随时会被清除），也不要入库。
+- `debug` 构建传 `-PciDebugSigning=true` 时会改用 release keystore：
+  CI 的 debug keystore 每次构建都重新生成，不固定签名会导致覆盖安装失败。
+- ⚠️ 未配 `KEYSTORE_BASE64` 时**不要**发版本化 Release（`publish=release`）：
+  会把一个签名不符、装不上的包推进 App 内更新通道。
+
 ### 版本号
 
 - `app/build.gradle`：`versionName "1.5.1"` / `versionCode 33`（18~21 被本机临时诊断包占用过）

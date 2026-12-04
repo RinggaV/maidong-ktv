@@ -39,21 +39,28 @@ android {
         vectorDrawables.useSupportLibrary = true
     }
 
-    // 签名配置:使用已有的 ktv_keystore.jks
-    //
-    // CI 上没有仓库外的 keystore，因此这里支持用环境变量覆盖（Gitea/GitHub Actions 的
-    // Secret 在构建时注入），默认值仍是本地仓库同级的 ktv_keystore.jks：
-    //   KTV_KEYSTORE_PATH / KTV_KEYSTORE_PASSWORD / KTV_KEY_ALIAS / KTV_KEY_PASSWORD
-    // 若 CI 没有提供 keystore，release 会退回 debug 签名（产物仅可用于测试，
-    // **不能覆盖安装正式包**），避免 CI 直接失败、也避免悄悄产出"看起来是正式包"的 APK。
-    def keystorePath = System.getenv("KTV_KEYSTORE_PATH") ?: "../../ktv_keystore.jks"
-    def releaseKeystore = file(keystorePath)
+    // 签名配置：与参考工程 Han1meViewer 保持一致 ——
+    //   - keystore 固定放在 $HOME/.android/keystore.jks（CI 由 Secret base64 解码到该路径）；
+    //   - 密码 / 别名走环境变量 KEYSTORE_PASSWORD / KEY_ALIAS（CI Secret 注入）；
+    //   - 本地老约定（仓库同级 ../../ktv_keystore.jks + 密码 123456）作为**回退**保留，
+    //     这样 Linux 构建机不设任何环境变量也能照旧打包。
+    // 找不到 keystore 时 release 退回 debug 签名（产物仅可测试，不能覆盖安装正式包），
+    // 既不让 CI 直接失败，也避免悄悄产出「看起来是正式包」的 APK。
+    def homeDir = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+    def homeKeystore = file("${homeDir}/.android/keystore.jks")
+    def legacyKeystore = file("../../ktv_keystore.jks")
+    def activeKeystore = homeKeystore.exists() ? homeKeystore : legacyKeystore
+    def envPassword = System.getenv("KEYSTORE_PASSWORD")
+    def storePasswordValue = (envPassword != null && !envPassword.trim().isEmpty()) ? envPassword.trim() : "123456"
+    def envAlias = System.getenv("KEY_ALIAS")
+    def keyAliasValue = (envAlias != null && !envAlias.trim().isEmpty()) ? envAlias.trim() : "ktv"
+
     signingConfigs {
         release {
-            storeFile releaseKeystore
-            storePassword System.getenv("KTV_KEYSTORE_PASSWORD") ?: "123456"
-            keyAlias System.getenv("KTV_KEY_ALIAS") ?: "ktv"
-            keyPassword System.getenv("KTV_KEY_PASSWORD") ?: "123456"
+            storeFile activeKeystore
+            storePassword storePasswordValue
+            keyAlias keyAliasValue
+            keyPassword storePasswordValue
         }
     }
 
@@ -61,10 +68,10 @@ android {
         release {
             minifyEnabled true
             shrinkResources true
-            if (releaseKeystore.exists()) {
+            if (activeKeystore.exists()) {
                 signingConfig signingConfigs.release
             } else {
-                logger.warn("[maidong-ktv] keystore 不存在(${keystorePath})，release 退回 debug 签名：产物仅供测试，不能覆盖安装正式包")
+                logger.warn("[maidong-ktv] 找不到 keystore（${homeKeystore} / ${legacyKeystore}），release 退回 debug 签名：产物仅供测试，不能覆盖安装正式包")
                 signingConfig signingConfigs.debug
             }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -72,6 +79,11 @@ android {
         debug {
             debuggable true
             applicationIdSuffix ".qa"
+            // CI 的 debug keystore 每次构建都重新生成，签名不一致会导致覆盖安装失败；
+            // 传 -PciDebugSigning=true 时改用 release keystore（applicationId 带 .qa，可与正式包共存）。
+            if (project.hasProperty("ciDebugSigning") && activeKeystore.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
