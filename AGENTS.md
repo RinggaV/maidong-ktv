@@ -456,8 +456,12 @@ $BT/apksigner verify 目标名.apk
 - App 侧：`SlimLibrary.kt`（断点续传 + 多镜像 + 边下边解压），
   `DatabaseBootstrapper.fetchRemoteVersion()` 优先读镜像的 `version`（= 官方 `date`），
   取不到再回落 `MuseDbSync`。两者写同一个 `db_version.txt`，30 天时效逻辑不变。
-- 国内加速：`SlimLibrary.MIRRORS` 第一项是 GitHub；把 `library.json` + `muse-slim.db.gz`
-  放到自己的服务器/Gitea 后，把地址插到数组**前面**即可（可多个，按顺序试）。
+- 国内加速（2026-12-04 实测）：`SlimLibrary.MIRRORS` 顺序为
+  `gh-proxy.com` → `ghfast.top` → GitHub。两个公共加速器都支持 Range（206），142MB 走它们；
+  **描述文件 `library.json` 始终先从 GitHub 取**（243 字节，慢也无所谓），md5 以官方为准，
+  这样代理即使不可信，篡改的库也会被校验拦下。
+  有自己的静态服务器时，把基址插到 `MIRRORS` 最前面（放 `library.json` + `muse-slim.db.gz` 即可），
+  无需改其它代码。
 - **⚠️ 主线程禁止网络 I/O**：`SongApiClient.getSongDownloadUrl` 的主线程分支只允许走
   本地 DB 兜底（`fetchFromDb`）。1.4.7 曾在该分支先调 `resolveNatively()` ——
   原生兜底最多 7 个源 × 8 秒超时，一旦有主线程调用者就会**卡死 UI 到 ANR**。

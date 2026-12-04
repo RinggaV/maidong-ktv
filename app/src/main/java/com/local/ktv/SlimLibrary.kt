@@ -41,12 +41,26 @@ object SlimLibrary {
     /**
      * 镜像基址，下面的文件名为 `library.json` 与 `muse-slim.db.gz`。
      *
-     * 默认 GitHub Release；国内如果慢，把两个文件放到自己的服务器/Gitea 静态目录，
-     * 把地址插到**前面**即可（例如 `http://ck.ac19.cn:6699/admin/maidong-ktv/releases/download/library`）。
+     * 顺序 = 下载优先级：
+     * 1. `gh-proxy.com` / `ghfast.top`：国内公共 GitHub 加速（2026-12-04 实测可用、支持 Range）；
+     * 2. 官方 GitHub：兜底，也是最可信的一份。
+     *
+     * ⚠️ 描述文件（`library.json`）**先从 GitHub 取**，取不到才用代理 —— md5 以官方为准，
+     * 这样即使代理不可信，篡改后的库也会被校验拦下。
+     *
+     * 有自己的静态服务器时，把基址插到数组最前面即可（放 `library.json` + `muse-slim.db.gz` 两个文件）。
      */
+    private const val GITHUB_BASE =
+        "https://github.com/RinggaV/maidong-ktv/releases/download/library"
+
     private val MIRRORS = arrayOf(
-        "https://github.com/RinggaV/maidong-ktv/releases/download/library",
+        "https://gh-proxy.com/$GITHUB_BASE",
+        "https://ghfast.top/$GITHUB_BASE",
+        GITHUB_BASE,
     )
+
+    /** 取描述文件时的尝试顺序：官方优先（可信），失败再用代理。 */
+    private val DESCRIPTOR_ORDER = arrayOf(GITHUB_BASE, "https://gh-proxy.com/$GITHUB_BASE")
 
     private const val DESCRIPTOR = "library.json"
     private const val PAYLOAD = "muse-slim.db.gz"
@@ -54,7 +68,6 @@ object SlimLibrary {
     private const val MIN_FREE_AFTER_WRITE = 32L * 1024 * 1024
 
     data class Descriptor(
-        val base: String,
         val version: String,
         val md5: String,
         val size: Long,
@@ -67,9 +80,9 @@ object SlimLibrary {
 
     private fun partialDb(): File = File(target.parentFile, "${target.name}.download")
 
-    /** 取镜像上的库描述；镜像都不可达时返回 null（调用方回落官方同步）。 */
+    /** 取镜像上的库描述；都不可达时返回 null（调用方回落官方同步）。 */
     fun fetchDescriptor(): Descriptor? {
-        for (base in MIRRORS) {
+        for (base in DESCRIPTOR_ORDER) {
             val text = runCatching { getText("$base/$DESCRIPTOR") }.getOrNull() ?: continue
             val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
             val version = json.optString("version").trim()
@@ -79,7 +92,7 @@ object SlimLibrary {
                 Log.w(TAG, "descriptor invalid at $base")
                 continue
             }
-            return Descriptor(base, version, md5, size, json.optLong("dbSize", 0L))
+            return Descriptor(version, md5, size, json.optLong("dbSize", 0L))
         }
         return null
     }
@@ -99,7 +112,7 @@ object SlimLibrary {
         val tmpDb = partialDb()
         try {
             onProgress(0, "正在下载精简曲库 0%")
-            downloadResumable("${descriptor.base}/$PAYLOAD", gz, descriptor.size) { pct ->
+            downloadFromMirrors(gz, descriptor.size) { pct ->
                 onProgress((pct * 88 / 100).coerceIn(0, 88), "正在下载精简曲库 $pct%")
             }
             onProgress(89, "正在校验曲库文件")
@@ -146,82 +159,101 @@ object SlimLibrary {
     }
 
     /**
-     * 断点续传下载。
+     * 依次尝试 [MIRRORS]，任意一个成功就结束；每个镜像最多试 2 次。
      *
-     * 服务器返回 206 时追加写；返回 200（不支持 Range）时清空重下。
-     * 中途断开只保留已下载部分，下次进来接着传。
+     * 换镜像时**不清空已下载的部分**：所有镜像给的是同一个文件（md5 已固定），
+     * 半截文件可以从下一个镜像继续续传。
      */
-    private fun downloadResumable(
-        url: String,
+    private fun downloadFromMirrors(
         dest: File,
         expectedSize: Long,
         onProgress: (Int) -> Unit,
     ) {
         var lastError: Throwable? = null
-        repeat(3) { attempt ->
-            try {
-                val existing = if (dest.exists()) dest.length() else 0L
-                if (expectedSize > 0 && existing >= expectedSize) {
-                    dest.delete()
-                }
-                var offset = if (dest.exists()) dest.length() else 0L
-                if (attempt == 0 && offset > 0) {
-                    MiliLog.info("SLIM-LIB 续传 from ${offset / 1048576}MB")
-                }
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20_000
-                    readTimeout = 60_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "MaidongKTV/1.2")
-                    setRequestProperty("Accept", "*/*")
-                    if (offset > 0) setRequestProperty("Range", "bytes=$offset-")
-                }
+        for (base in MIRRORS) {
+            val host = base.substringAfter("//").substringBefore("/")
+            val url = "$base/$PAYLOAD"
+            repeat(2) { attempt ->
                 try {
-                    val code = conn.responseCode
-                    if (code == HttpURLConnection.HTTP_OK) {
-                        offset = 0L   // 服务器忽略 Range：从头写
-                    } else if (code != 206) {
-                        error("HTTP $code")
-                    }
-                    val bodyLength = conn.contentLengthCompat()
-                    val total = if (code == 206 && bodyLength > 0) offset + bodyLength else bodyLength
-                    var written = offset
-                    var lastPercent = -1
-                    conn.inputStream.buffered(256 * 1024).use { input ->
-                        FileOutputStream(dest, offset > 0).use { raw ->
-                            BufferedOutputStream(raw, 256 * 1024).use { out ->
-                                val buffer = ByteArray(256 * 1024)
-                                while (true) {
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    out.write(buffer, 0, count)
-                                    written += count
-                                    if (total > 0) {
-                                        val pct = (written * 100 / total).toInt().coerceIn(0, 99)
-                                        if (pct != lastPercent) {
-                                            lastPercent = pct
-                                            onProgress(pct)
-                                        }
-                                    }
+                    downloadOnce(url, dest, expectedSize, onProgress)
+                    MiliLog.info("SLIM-LIB 下载完成 host=$host size=${dest.length() / 1048576}MB")
+                    return
+                } catch (error: Throwable) {
+                    lastError = error
+                    Log.w(TAG, "mirror $host attempt ${attempt + 1} failed: ${error.message}")
+                    MiliLog.warn(
+                        "SLIM-LIB 镜像失败 host=$host attempt=${attempt + 1} " +
+                            "${error.javaClass.simpleName}: ${error.message}",
+                    )
+                    Thread.sleep(800L)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("精简曲库下载失败：所有镜像均不可用")
+    }
+
+    /**
+     * 单次下载（支持断点续传）。
+     *
+     * 服务器返回 206 时追加写；返回 200（不支持 Range）时清空重下。
+     */
+    private fun downloadOnce(
+        url: String,
+        dest: File,
+        expectedSize: Long,
+        onProgress: (Int) -> Unit,
+    ) {
+        var offset = if (dest.exists()) dest.length() else 0L
+        if (expectedSize > 0 && offset >= expectedSize) {
+            dest.delete()
+            offset = 0L
+        }
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 45_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "MaidongKTV/1.2")
+            setRequestProperty("Accept", "*/*")
+            if (offset > 0) setRequestProperty("Range", "bytes=$offset-")
+        }
+        try {
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_OK) {
+                offset = 0L   // 服务器忽略 Range：从头写
+            } else if (code != 206) {
+                error("HTTP $code")
+            }
+            if (offset > 0) MiliLog.info("SLIM-LIB 续传 from ${offset / 1048576}MB")
+            val bodyLength = conn.contentLengthCompat()
+            val total = if (code == 206 && bodyLength > 0) offset + bodyLength else bodyLength
+            var written = offset
+            var lastPercent = -1
+            conn.inputStream.buffered(256 * 1024).use { input ->
+                FileOutputStream(dest, offset > 0).use { raw ->
+                    BufferedOutputStream(raw, 256 * 1024).use { out ->
+                        val buffer = ByteArray(256 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            out.write(buffer, 0, count)
+                            written += count
+                            if (total > 0) {
+                                val pct = (written * 100 / total).toInt().coerceIn(0, 99)
+                                if (pct != lastPercent) {
+                                    lastPercent = pct
+                                    onProgress(pct)
                                 }
                             }
                         }
                     }
-                    if (expectedSize > 0 && dest.length() != expectedSize) {
-                        error("下载长度不符：${dest.length()} != $expectedSize")
-                    }
-                    return
-                } finally {
-                    conn.disconnect()
                 }
-            } catch (error: Throwable) {
-                lastError = error
-                Log.w(TAG, "download attempt ${attempt + 1} failed: ${error.message}")
-                MiliLog.warn("SLIM-LIB 下载失败 attempt=${attempt + 1}: ${error.javaClass.simpleName}")
-                Thread.sleep(1_500L * (attempt + 1))
             }
+            if (expectedSize > 0 && dest.length() != expectedSize) {
+                error("下载长度不符：${dest.length()} != $expectedSize")
+            }
+        } finally {
+            conn.disconnect()
         }
-        throw lastError ?: IllegalStateException("精简曲库下载失败")
     }
 
     /** 边解压边落盘，每 64MB 校验剩余空间。 */
