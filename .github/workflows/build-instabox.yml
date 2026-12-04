@@ -43,7 +43,11 @@ on:
         default: ''
 
 concurrency:
-  group: build-instabox-${{ github.ref }}-${{ inputs.build_type || 'release' }}
+  # 注意：同 group 下 `cancel-in-progress: false` 时，**旧的排队 run 会被新的顶掉**，
+  # 且没排到执行的 run 不会创建 job —— InstaBox 收不到 workflow_job 事件，就一直不接单。
+  # 之前 push run 卡住导致后续 dispatch 全部 pending 就是这个原因。group 里带上 event_name，
+  # 至少让 push 与手动派发互不阻塞；同一来源连续触发时，若发现卡住请先 `gh run cancel`。
+  group: build-instabox-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'release' }}
   cancel-in-progress: false
 
 jobs:
@@ -111,6 +115,26 @@ jobs:
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           "$SDKM" --install "platform-tools" "platforms;android-35" "build-tools;34.0.0" >/dev/null
           ls "$SDK/platforms"
+
+      # 仓库把 gradle.properties 列进了 .gitignore（各机器本地调优），但
+      # `android.useAndroidX=true` 是**构建必需**项，缺了会直接失败：
+      #   Configuration contains AndroidX dependencies, but `android.useAndroidX` is not enabled
+      # 本地能编是因为机器上有一份未入库的同名文件；CI 是干净 checkout，必须自己补一份。
+      - name: Ensure gradle.properties
+        run: |
+          set -euo pipefail
+          if [ -f gradle.properties ]; then
+            echo "[gradle] 仓库内已有 gradle.properties，直接使用："
+            cat gradle.properties
+            exit 0
+          fi
+          cat > gradle.properties <<'EOF'
+          # CI 生成：仅包含构建必需项。GDK/AGP 需要的 AndroidX 开关。
+          android.useAndroidX=true
+          android.enableJetifier=false
+          EOF
+          echo "[gradle] 已生成 gradle.properties"
+          cat gradle.properties
 
       # keystore 不在仓库里（签名密钥绝不入库），由 CI Secret 提供。
       # 缺少 Secret 时不中断构建：app/build.gradle 会退回 debug 签名，
