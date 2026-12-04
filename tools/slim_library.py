@@ -57,8 +57,16 @@ KEEP_INDEXES = [
     "CREATE INDEX singers_type_area ON singers(type, area, hot_score DESC)",
     "CREATE INDEX singers_area ON singers(area, hot_score DESC)",
     # 关联表 / 歌单
+    #
+    # ⚠️ `song_singer_relations(song_id)` **必须保留**：song 列表的投影里有一句
+    #   (SELECT group_concat(sg.name,'、') FROM ssr JOIN singers ... WHERE ssr.song_id = s.id)
+    # 没有这个索引就会对 78 万行做全表扫描（每行一次！）。2026-12-05 实测：
+    # 缺索引时一次搜索 2.5s（PC）/ 卡死（盒子），补上后 0.13s。
+    # 同理 playlist_songs 也要能按 song_id 反查。
     "CREATE INDEX ssr_singer ON song_singer_relations(singer_id)",
+    "CREATE INDEX ssr_song ON song_singer_relations(song_id)",
     "CREATE INDEX ps_pl ON playlist_songs(playlist_id, sort_no)",
+    "CREATE INDEX ps_song ON playlist_songs(song_id)",
 ]
 
 
@@ -194,6 +202,21 @@ def slim(full_path: str, slim_path: str) -> None:
         if n1 != n2:
             raise RuntimeError(f"表 {table} 行数不一致：{n1} != {n2}")
     a.close()
+
+    # 关键索引自检：漏一个就可能让 App 退化成全表扫描（缺 ssr(song_id) 时搜索 2.5s→卡死）
+    required = {
+        "song_singer_relations": "song_id",
+        "playlist_songs": "song_id",
+    }
+    for table, column in required.items():
+        found = False
+        for row in b.execute(f"PRAGMA index_list('{table}')"):
+            cols = [info[2] for info in b.execute(f"PRAGMA index_info('{row[1]}')")]
+            if cols and cols[0] == column:
+                found = True
+                break
+        if not found:
+            raise RuntimeError(f"精简库缺少 {table}({column}) 索引，App 查询会退化成全表扫描")
     b.close()
     log(f"瘦身完成 {os.path.getsize(slim_path) // 1048576}MB（原 {os.path.getsize(full_path) // 1048576}MB）")
 
