@@ -30,6 +30,9 @@ class Song {
     @JvmField var accomp = 0
     @JvmField var hotScore = 0
     @JvmField var localHotScore = 0
+
+    /** 曲库推荐分（`songs.rec_score`），搜索归并排序用；不参与展示。 */
+    @JvmField var recScore = 0
     @JvmField var singerNames: String? = null
     @JvmField var pOrigin: String? = null
     @JvmField var pAccomp: String? = null
