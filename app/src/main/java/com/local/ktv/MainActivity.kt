@@ -255,7 +255,7 @@ class MainActivity : AppCompatActivity() {
     private var fullScreenNetworkBadge: TextView? = null
     private var updateCheckStarted = false
     private var compactUi = false
-    private val remoteNetworkMonitor = object : Runnable {
+    private val remoteNetworkMonitor: Runnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
             // localIp() 会枚举网卡与地址表，移到后台线程避免每 5s 阻塞主线程。
@@ -269,7 +269,7 @@ class MainActivity : AppCompatActivity() {
                         // 换网/换 IP 后出口 IP 可能变化, 歌曲源会话必须重建(见 refreshNetworkState)。
                         refreshNetworkState("ip-change:$ip", notify = false)
                     }
-                    main.postDelayed(this@MainActivity.remoteNetworkMonitor, 5000)
+                    main.postDelayed(remoteNetworkMonitor, 5000)
                 }
             }
         }

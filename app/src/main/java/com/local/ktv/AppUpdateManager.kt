@@ -439,7 +439,7 @@ object AppUpdateManager {
             }
         }
         // 换过签名密钥：旧版机器装新包会直接「应用未安装」，这里提前说清楚原因
-        if (signatureDiffers(activity, file)) {
+        if (signatureDiffers(context, file)) {
             error("安装包签名与当前版本不一致（本版更换了签名密钥）。请先在系统里卸载旧版，再安装新版本。")
         }
     }
@@ -451,11 +451,11 @@ object AppUpdateManager {
      * 也不要因为读不到就拦住一次正常更新**。
      */
     @Suppress("DEPRECATION")
-    private fun signatureDiffers(activity: Activity, apk: File): Boolean = runCatching {
-        val manager = activity.packageManager
+    private fun signatureDiffers(context: android.content.Context, apk: File): Boolean = runCatching {
+        val manager = context.packageManager
         val archive = manager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNATURES)
         val incoming = archive?.signatures?.firstOrNull()?.toByteArray() ?: return@runCatching false
-        val installed = manager.getPackageInfo(activity.packageName, PackageManager.GET_SIGNATURES)
+        val installed = manager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
             .signatures?.firstOrNull()?.toByteArray() ?: return@runCatching false
         !incoming.contentEquals(installed)
     }.getOrDefault(false)
