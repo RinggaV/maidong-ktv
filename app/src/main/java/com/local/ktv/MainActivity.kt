@@ -258,6 +258,7 @@ class MainActivity : AppCompatActivity() {
     private val remoteNetworkMonitor: Runnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
+            val self = this
             // localIp() 会枚举网卡与地址表，移到后台线程避免每 5s 阻塞主线程。
             io.execute {
                 val ip = localIp().takeIf { LocalRemoteServer.isPrivateIpv4(it) }
@@ -269,7 +270,7 @@ class MainActivity : AppCompatActivity() {
                         // 换网/换 IP 后出口 IP 可能变化, 歌曲源会话必须重建(见 refreshNetworkState)。
                         refreshNetworkState("ip-change:$ip", notify = false)
                     }
-                    main.postDelayed(remoteNetworkMonitor, 5000)
+                    main.postDelayed(self, 5000)
                 }
             }
         }
