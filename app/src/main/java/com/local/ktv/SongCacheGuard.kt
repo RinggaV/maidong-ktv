@@ -149,7 +149,13 @@ object SongCacheGuard {
      */
     fun cacheCapBytes(): Long = runCatching {
         val stat = android.os.StatFs(AppPaths.root.absolutePath)
-        (stat.totalBytes * CACHE_CAP_RATIO).toLong().coerceIn(CACHE_CAP_MIN, CACHE_CAP_MAX)
+        val total = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN_MR2) {
+            stat.totalBytes
+        } else {
+            @Suppress("DEPRECATION")
+            stat.blockCount.toLong() * stat.blockSize.toLong()
+        }
+        (total * CACHE_CAP_RATIO).toLong().coerceIn(CACHE_CAP_MIN, CACHE_CAP_MAX)
     }.getOrDefault(CACHE_CAP_MIN)
 
     /**

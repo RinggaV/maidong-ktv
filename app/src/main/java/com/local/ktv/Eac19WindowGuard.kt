@@ -1,5 +1,7 @@
 package com.local.ktv
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 
 /**
@@ -44,7 +46,12 @@ object Eac19WindowGuard {
         }
         if (shouldNotify) {
             Log.w(TAG, "歌曲源 risk-control 403 (trial window expired)")
-            onBlocked?.invoke()
+            val callback = onBlocked ?: return
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                callback.invoke()
+            } else {
+                Handler(Looper.getMainLooper()).post { onBlocked?.invoke() }
+            }
         }
     }
 

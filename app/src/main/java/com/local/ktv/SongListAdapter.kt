@@ -2,10 +2,12 @@ package com.local.ktv
 
 import android.content.Context
 import android.graphics.Color
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -48,7 +50,7 @@ class SongListAdapter(
 ) : BaseAdapter() {
     private val density = context.resources.displayMetrics.density
     private val columns = if (mode in SINGLE_COLUMN_MODES) 1 else 2
-    private val cardIds = HashMap<String, Int>()
+    private val cardIds = HashMap<String, Int>(songs.size * 2)
 
     /** 当前行高(px)。0 = 保持内容自然高度(滚动列表用)。 */
     var rowHeightPx: Int = initialRowHeightPx
@@ -87,193 +89,436 @@ class SongListAdapter(
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
         val view = if (columns == 1) {
-            createSingleRow(songs[position], position).apply {
-                if (position == count - 1) nextFocusDownId = previousPageFocusId
-            }
+            bindSingleRow(position, convertView)
         } else {
-            LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                repeat(2) { column ->
-                    val index = position * 2 + column
-                    val cell = songs.getOrNull(index)?.let {
-                        createCatalogCell(it, index, column, position == count - 1)
-                    } ?: View(context)
-                    addView(
-                        cell,
-                        LinearLayout.LayoutParams(0, -1, 1f),
-                    )
-                }
-            }
+            bindTwoColumnRow(position, convertView)
         }
         // 分页列表: 让整行背景铺满均分行高; 滚动列表保持自然高度。
         if (rowHeightPx > 0) {
-            view.layoutParams = android.widget.AbsListView.LayoutParams(
-                android.widget.AbsListView.LayoutParams.MATCH_PARENT,
-                rowHeightPx,
-            )
+            val lp = view.layoutParams as? AbsListView.LayoutParams
+            if (lp == null || lp.height != rowHeightPx) {
+                view.layoutParams = AbsListView.LayoutParams(
+                    AbsListView.LayoutParams.MATCH_PARENT,
+                    rowHeightPx,
+                )
+            }
         }
         return view
     }
 
-    private fun createSingleRow(song: Song, index: Int): View = when (mode) {
-        "rank" -> createRankRow(song, index)
-        "ordered" -> createOrderedRow(song, index)
-        "downloads" -> createDownloadRow(song, index)
-        "sang" -> createSangRow(song, index)
-        else -> createCatalogCell(song, index, 0, index == count - 1)
+    // ─── ViewHolder 复用实现 ─────────────────────────────────────────────
+
+    private class CatalogCellHolder(
+        val root: LinearLayout,
+        val title: TextView,
+        val singer: TextView,
+        val statusIcon: ImageView,
+        val moreIcon: ImageView,
+    ) {
+        var boundSong: Song? = null
     }
 
-    private fun createCatalogCell(song: Song, songIndex: Int, column: Int, lastRow: Boolean): View {
-        val state = stateFor(song)
-        return LinearLayout(context).apply {
+    private class TwoColRowHolder(
+        val root: LinearLayout,
+        val cells: Array<CatalogCellHolder>,
+    )
+
+    private class RankRowHolder(
+        val root: LinearLayout,
+        val badgeIcon: ImageView,
+        val badgeText: TextView,
+        val title: TextView,
+        val singer: TextView,
+        val statusIcon: ImageView,
+    ) {
+        var boundSong: Song? = null
+    }
+
+    private class OrderedRowHolder(
+        val root: LinearLayout,
+        val playingIcon: ImageView,
+        val indexText: TextView,
+        val title: TextView,
+        val singer: TextView,
+        val topBtn: ImageView,
+        val deleteBtn: ImageView,
+    ) {
+        var boundSong: Song? = null
+    }
+
+    private class DownloadRowHolder(
+        val root: LinearLayout,
+        val indexText: TextView,
+        val title: TextView,
+        val singer: TextView,
+        val progressBar: ProgressBar,
+        val actionBtn: ImageView,
+        val deleteBtn: ImageView,
+    ) {
+        var boundSong: Song? = null
+        var actionMode: Int = 0 // 0=none, 1=pauseResume, 2=play
+    }
+
+    private class SangRowHolder(
+        val root: LinearLayout,
+        val indexText: TextView,
+        val title: TextView,
+        val singer: TextView,
+        val orderBtn: ImageView,
+    ) {
+        var boundSong: Song? = null
+    }
+
+    private fun bindTwoColumnRow(position: Int, convertView: View?): View {
+        val holder = (convertView?.tag as? TwoColRowHolder) ?: createTwoColumnRowHolder()
+        val lastRow = position == count - 1
+        for (column in 0 until 2) {
+            val cellHolder = holder.cells[column]
+            val index = position * 2 + column
+            val song = songs.getOrNull(index)
+            if (song == null) {
+                cellHolder.boundSong = null
+                cellHolder.root.visibility = View.INVISIBLE
+                cellHolder.root.isFocusable = false
+                cellHolder.root.isClickable = false
+            } else {
+                cellHolder.root.visibility = View.VISIBLE
+                cellHolder.root.isFocusable = true
+                cellHolder.root.isClickable = true
+                bindCatalogCell(cellHolder, song, index, column, lastRow)
+            }
+        }
+        return holder.root
+    }
+
+    private fun createTwoColumnRowHolder(): TwoColRowHolder {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val cells = Array(2) {
+            val cell = createCatalogCellHolder()
+            row.addView(cell.root, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            cell
+        }
+        return TwoColRowHolder(row, cells).also { row.tag = it }
+    }
+
+    private fun createCatalogCellHolder(): CatalogCellHolder {
+        val title = makeText(16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL)
+        val singer = makeText(14, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL)
+        val statusIcon = makeIcon(R.drawable.ott_ic_download, null)
+        val moreIcon = makeIcon(R.drawable.ott_ic_more, null)
+        val info = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(singer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        val root = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(4), 0, dp(4))
             setBackgroundResource(R.drawable.ott_bg_item)
-            val info = songInfo(song, stacked = true)
             addView(info, LinearLayout.LayoutParams(0, dp(52), 1f))
-            if (!state.local || state.queued) {
-                addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
-            }
-            addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))
-            configureSongCard(this, song, songIndex)
-            if (songIndex >= columns) nextFocusUpId = cardId(songIndex - columns)
-            if (column == 1) nextFocusLeftId = cardId(songIndex - 1)
-            if (column == 0 && songIndex + 1 < songs.size) nextFocusRightId = cardId(songIndex + 1)
-            if (!lastRow && songIndex + columns < songs.size) nextFocusDownId = cardId(songIndex + columns)
-            if (lastRow) {
-                nextFocusDownId = if (column == 0) previousPageFocusId else nextPageFocusId
-            }
+            addView(statusIcon, LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(moreIcon, LinearLayout.LayoutParams(dp(40), dp(40)))
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            installPressAnimation(this)
+        }
+        val holder = CatalogCellHolder(root, title, singer, statusIcon, moreIcon)
+        root.setOnClickListener { holder.boundSong?.let(callbacks.onPrimary) }
+        root.setOnLongClickListener { holder.boundSong?.let(callbacks.onMore); true }
+        return holder
+    }
+
+    private fun bindCatalogCell(
+        holder: CatalogCellHolder,
+        song: Song,
+        songIndex: Int,
+        column: Int,
+        lastRow: Boolean,
+    ) {
+        val state = stateFor(song)
+        holder.boundSong = song
+        holder.title.text = song.title.orEmpty()
+        holder.singer.text = song.singer.orEmpty()
+        if (!state.local || state.queued) {
+            holder.statusIcon.visibility = View.VISIBLE
+            holder.statusIcon.setImageResource(
+                if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download,
+            )
+        } else {
+            holder.statusIcon.visibility = View.GONE
+        }
+        bindSongCardMeta(holder.root, song, songIndex, state)
+        holder.root.nextFocusUpId = if (songIndex >= columns) cardId(songIndex - columns) else View.NO_ID
+        holder.root.nextFocusLeftId = if (column == 1) cardId(songIndex - 1) else View.NO_ID
+        holder.root.nextFocusRightId = if (column == 0 && songIndex + 1 < songs.size) cardId(songIndex + 1) else View.NO_ID
+        holder.root.nextFocusDownId = when {
+            lastRow -> if (column == 0) previousPageFocusId else nextPageFocusId
+            songIndex + columns < songs.size -> cardId(songIndex + columns)
+            else -> View.NO_ID
         }
     }
 
-    private fun createRankRow(song: Song, index: Int): View {
+    private fun bindSingleRow(position: Int, convertView: View?): View {
+        val song = songs[position]
+        val view = when (mode) {
+            "rank" -> bindRankRow(song, position, convertView)
+            "ordered" -> bindOrderedRow(song, position, convertView)
+            "downloads" -> bindDownloadRow(song, position, convertView)
+            "sang" -> bindSangRow(song, position, convertView)
+            else -> {
+                val holder = (convertView?.tag as? CatalogCellHolder) ?: createCatalogCellHolder().also {
+                    it.root.tag = it
+                }
+                bindCatalogCell(holder, song, position, 0, position == count - 1)
+                holder.root
+            }
+        }
+        if (position == count - 1) {
+            view.nextFocusDownId = previousPageFocusId
+        } else if (mode in SINGLE_COLUMN_MODES) {
+            view.nextFocusDownId = View.NO_ID
+        }
+        return view
+    }
+
+    private fun bindRankRow(song: Song, index: Int, convertView: View?): View {
+        val holder = (convertView?.tag as? RankRowHolder) ?: run {
+            val badgeIcon = makeIcon(R.drawable.ic_rank_order_1, null)
+            val badgeText = makeText(16, Color.WHITE, Gravity.CENTER)
+            val title = makeText(16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL)
+            val singer = makeText(16, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL)
+            val statusIcon = makeIcon(R.drawable.ott_ic_download, null)
+            val moreIcon = makeIcon(R.drawable.ott_ic_more, null)
+            val info = createHorizontalSongInfo(title, singer)
+            val root = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.ott_bg_item)
+                addView(badgeIcon, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(badgeText, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(info, LinearLayout.LayoutParams(0, dp(48), 1f))
+                addView(statusIcon, LinearLayout.LayoutParams(dp(40), dp(40)))
+                addView(moreIcon, LinearLayout.LayoutParams(dp(40), dp(40)))
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                installPressAnimation(this)
+            }
+            RankRowHolder(root, badgeIcon, badgeText, title, singer, statusIcon).also { h ->
+                root.tag = h
+                root.setOnClickListener { h.boundSong?.let(callbacks.onPrimary) }
+                root.setOnLongClickListener { h.boundSong?.let(callbacks.onMore); true }
+            }
+        }
         val state = stateFor(song)
         val order = pageOffset + index + 1
-        return LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundResource(R.drawable.ott_bg_item)
-            val badge = if (order <= 3) {
-                icon(
-                    intArrayOf(R.drawable.ic_rank_order_1, R.drawable.ic_rank_order_2, R.drawable.ic_rank_order_3)[order - 1],
-                    null,
-                )
-            } else {
-                text(order.toString(), 16, Color.WHITE, Gravity.CENTER)
-            }
-            addView(badge, LinearLayout.LayoutParams(dp(47), dp(48)))
-            addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (!state.local || state.queued) {
-                addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
-            }
-            addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))
-            configureSongCard(this, song, index)
-        }
-    }
-
-    private fun createOrderedRow(song: Song, index: Int): View {
-        val state = stateFor(song)
-        return LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundResource(R.drawable.ott_bg_download)
-            addView(
-                if (state.current) icon(R.drawable.ott_ic_playing, null)
-                else text((index + 1).toString(), 16, Color.WHITE, Gravity.CENTER),
-                LinearLayout.LayoutParams(dp(47), dp(48)),
-            )
-            addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (!state.current) {
-                addView(icon(R.drawable.ic_add_to_top) { callbacks.onTop(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-                addView(icon(R.drawable.ic_delete) { callbacks.onDelete(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-            }
-            configureSongCard(this, song, index)
-        }
-    }
-
-    private fun createDownloadRow(song: Song, index: Int): View {
-        val state = stateFor(song)
-        return LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundResource(R.drawable.ott_bg_download)
-            addView(text((index + 1).toString(), 16, Color.WHITE, Gravity.CENTER), LinearLayout.LayoutParams(dp(47), dp(48)))
-            addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (state.downloading) {
-                addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100
-                    progress = state.progress
-                    progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
-                }, LinearLayout.LayoutParams(dp(90), dp(8)).apply { marginEnd = dp(6) })
-            }
-            when {
-                state.failed || state.paused -> addView(
-                    icon(R.drawable.ic_download_retry) { callbacks.onPauseResume(song) },
-                    LinearLayout.LayoutParams(dp(36), dp(36)),
-                )
-                state.downloading -> addView(
-                    icon(R.drawable.ic_pause) { callbacks.onPauseResume(song) },
-                    LinearLayout.LayoutParams(dp(36), dp(36)),
-                )
-                state.local -> addView(
-                    icon(R.drawable.ott_ic_play) { callbacks.onPrimary(song) },
-                    LinearLayout.LayoutParams(dp(36), dp(36)),
-                )
-            }
-            addView(icon(R.drawable.ic_delete) { callbacks.onDelete(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-            configureSongCard(this, song, index)
-        }
-    }
-
-    private fun createSangRow(song: Song, index: Int): View = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setBackgroundResource(R.drawable.ott_bg_item)
-        addView(text((index + 1).toString(), 16, Color.WHITE, Gravity.CENTER), LinearLayout.LayoutParams(dp(47), dp(48)))
-        addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-        addView(icon(R.drawable.ic_order_song) { callbacks.onPrimary(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-        configureSongCard(this, song, index)
-    }
-
-    private fun songInfo(song: Song, stacked: Boolean): View = LinearLayout(context).apply {
-        orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        if (stacked) {
-            addView(text(song.title.orEmpty(), 16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL), LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(text(song.singer.orEmpty(), 14, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL), LinearLayout.LayoutParams(-1, 0, 1f))
+        holder.boundSong = song
+        if (order <= 3) {
+            holder.badgeIcon.visibility = View.VISIBLE
+            holder.badgeText.visibility = View.GONE
+            holder.badgeIcon.setImageResource(RANK_BADGES[order - 1])
         } else {
-            addView(text(song.title.orEmpty(), 16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL), LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(12) })
-            addView(text(song.singer.orEmpty(), 16, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL), LinearLayout.LayoutParams(0, -1, 1f))
+            holder.badgeIcon.visibility = View.GONE
+            holder.badgeText.visibility = View.VISIBLE
+            holder.badgeText.text = order.toString()
         }
+        holder.title.text = song.title.orEmpty()
+        holder.singer.text = song.singer.orEmpty()
+        if (!state.local || state.queued) {
+            holder.statusIcon.visibility = View.VISIBLE
+            holder.statusIcon.setImageResource(
+                if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download,
+            )
+        } else {
+            holder.statusIcon.visibility = View.GONE
+        }
+        bindSongCardMeta(holder.root, song, index, state)
+        return holder.root
     }
 
-    private fun text(value: String, size: Int, color: Int, gravityValue: Int) = TextView(context).apply {
-        text = value
+    private fun bindOrderedRow(song: Song, index: Int, convertView: View?): View {
+        val holder = (convertView?.tag as? OrderedRowHolder) ?: run {
+            val playingIcon = makeIcon(R.drawable.ott_ic_playing, null)
+            val indexText = makeText(16, Color.WHITE, Gravity.CENTER)
+            val title = makeText(16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL)
+            val singer = makeText(16, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL)
+            val topBtn = makeIcon(R.drawable.ic_add_to_top, {})
+            val deleteBtn = makeIcon(R.drawable.ic_delete, {})
+            val info = createHorizontalSongInfo(title, singer)
+            val root = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.ott_bg_download)
+                addView(playingIcon, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(indexText, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(info, LinearLayout.LayoutParams(0, dp(48), 1f))
+                addView(topBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                addView(deleteBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                installPressAnimation(this)
+            }
+            OrderedRowHolder(root, playingIcon, indexText, title, singer, topBtn, deleteBtn).also { h ->
+                root.tag = h
+                root.setOnClickListener { h.boundSong?.let(callbacks.onPrimary) }
+                root.setOnLongClickListener { h.boundSong?.let(callbacks.onMore); true }
+                topBtn.setOnClickListener { h.boundSong?.let(callbacks.onTop) }
+                deleteBtn.setOnClickListener { h.boundSong?.let(callbacks.onDelete) }
+            }
+        }
+        val state = stateFor(song)
+        holder.boundSong = song
+        holder.playingIcon.visibility = if (state.current) View.VISIBLE else View.GONE
+        holder.indexText.visibility = if (state.current) View.GONE else View.VISIBLE
+        if (!state.current) holder.indexText.text = (index + 1).toString()
+        holder.title.text = song.title.orEmpty()
+        holder.singer.text = song.singer.orEmpty()
+        val actionVis = if (state.current) View.GONE else View.VISIBLE
+        holder.topBtn.visibility = actionVis
+        holder.deleteBtn.visibility = actionVis
+        bindSongCardMeta(holder.root, song, index, state)
+        return holder.root
+    }
+
+    private fun bindDownloadRow(song: Song, index: Int, convertView: View?): View {
+        val holder = (convertView?.tag as? DownloadRowHolder) ?: run {
+            val indexText = makeText(16, Color.WHITE, Gravity.CENTER)
+            val title = makeText(16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL)
+            val singer = makeText(16, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL)
+            val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
+            }
+            val actionBtn = makeIcon(R.drawable.ic_pause, {})
+            val deleteBtn = makeIcon(R.drawable.ic_delete, {})
+            val info = createHorizontalSongInfo(title, singer)
+            val root = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.ott_bg_download)
+                addView(indexText, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(info, LinearLayout.LayoutParams(0, dp(48), 1f))
+                addView(progressBar, LinearLayout.LayoutParams(dp(90), dp(8)).apply { marginEnd = dp(6) })
+                addView(actionBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                addView(deleteBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                installPressAnimation(this)
+            }
+            DownloadRowHolder(root, indexText, title, singer, progressBar, actionBtn, deleteBtn).also { h ->
+                root.tag = h
+                root.setOnClickListener { h.boundSong?.let(callbacks.onPrimary) }
+                root.setOnLongClickListener { h.boundSong?.let(callbacks.onMore); true }
+                actionBtn.setOnClickListener {
+                    val s = h.boundSong ?: return@setOnClickListener
+                    if (h.actionMode == 1) callbacks.onPauseResume(s)
+                    else if (h.actionMode == 2) callbacks.onPrimary(s)
+                }
+                deleteBtn.setOnClickListener { h.boundSong?.let(callbacks.onDelete) }
+            }
+        }
+        val state = stateFor(song)
+        holder.boundSong = song
+        holder.indexText.text = (index + 1).toString()
+        holder.title.text = song.title.orEmpty()
+        holder.singer.text = song.singer.orEmpty()
+        if (state.downloading) {
+            holder.progressBar.visibility = View.VISIBLE
+            if (holder.progressBar.progress != state.progress) holder.progressBar.progress = state.progress
+        } else {
+            holder.progressBar.visibility = View.GONE
+        }
+        when {
+            state.failed || state.paused -> {
+                holder.actionMode = 1
+                holder.actionBtn.visibility = View.VISIBLE
+                holder.actionBtn.setImageResource(R.drawable.ic_download_retry)
+            }
+            state.downloading -> {
+                holder.actionMode = 1
+                holder.actionBtn.visibility = View.VISIBLE
+                holder.actionBtn.setImageResource(R.drawable.ic_pause)
+            }
+            state.local -> {
+                holder.actionMode = 2
+                holder.actionBtn.visibility = View.VISIBLE
+                holder.actionBtn.setImageResource(R.drawable.ott_ic_play)
+            }
+            else -> {
+                holder.actionMode = 0
+                holder.actionBtn.visibility = View.GONE
+            }
+        }
+        bindSongCardMeta(holder.root, song, index, state)
+        return holder.root
+    }
+
+    private fun bindSangRow(song: Song, index: Int, convertView: View?): View {
+        val holder = (convertView?.tag as? SangRowHolder) ?: run {
+            val indexText = makeText(16, Color.WHITE, Gravity.CENTER)
+            val title = makeText(16, Color.WHITE, Gravity.START or Gravity.CENTER_VERTICAL)
+            val singer = makeText(16, Color.rgb(193, 193, 193), Gravity.START or Gravity.CENTER_VERTICAL)
+            val orderBtn = makeIcon(R.drawable.ic_order_song, {})
+            val info = createHorizontalSongInfo(title, singer)
+            val root = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.ott_bg_item)
+                addView(indexText, LinearLayout.LayoutParams(dp(47), dp(48)))
+                addView(info, LinearLayout.LayoutParams(0, dp(48), 1f))
+                addView(orderBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                installPressAnimation(this)
+            }
+            SangRowHolder(root, indexText, title, singer, orderBtn).also { h ->
+                root.tag = h
+                root.setOnClickListener { h.boundSong?.let(callbacks.onPrimary) }
+                root.setOnLongClickListener { h.boundSong?.let(callbacks.onMore); true }
+                orderBtn.setOnClickListener { h.boundSong?.let(callbacks.onPrimary) }
+            }
+        }
+        val state = stateFor(song)
+        holder.boundSong = song
+        holder.indexText.text = (index + 1).toString()
+        holder.title.text = song.title.orEmpty()
+        holder.singer.text = song.singer.orEmpty()
+        bindSongCardMeta(holder.root, song, index, state)
+        return holder.root
+    }
+
+    private fun createHorizontalSongInfo(title: TextView, singer: TextView): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                title,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = dp(12) },
+            )
+            addView(singer, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
+
+    private fun makeText(size: Int, color: Int, gravityValue: Int) = TextView(context).apply {
         textSize = size.toFloat()
         setTextColor(color)
         gravity = gravityValue
         isSingleLine = true
-        ellipsize = android.text.TextUtils.TruncateAt.END
+        ellipsize = TextUtils.TruncateAt.END
     }
 
-    private fun icon(resource: Int, action: (() -> Unit)?): ImageView = ImageView(context).apply {
+    private fun makeIcon(resource: Int, action: (() -> Unit)?): ImageView = ImageView(context).apply {
         setImageResource(resource)
         scaleType = ImageView.ScaleType.CENTER_INSIDE
         setPadding(dp(7), dp(7), dp(7), dp(7))
         isFocusable = action != null
         isClickable = action != null
-        action?.let { callback ->
+        if (action != null) {
             id = View.generateViewId()
             installPressAnimation(this)
-            setOnClickListener { callback() }
         }
     }
 
-    private fun configureSongCard(card: View, song: Song, songIndex: Int) {
+    private fun bindSongCardMeta(card: View, song: Song, songIndex: Int, state: SongRowState) {
         card.id = cardId(songIndex)
-        val state = stateFor(song)
         val stateText = when {
             state.current -> "正在播放"
             state.queued -> "已点"
@@ -285,10 +530,6 @@ class SongListAdapter(
             FOCUS_PREFIX + songKey(song),
             "歌曲，${song.title.orEmpty()}，歌手，${song.singer.orEmpty()}，$stateText，双击点歌，长按查看更多",
         )
-        (card as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        installPressAnimation(card)
-        card.setOnClickListener { callbacks.onPrimary(song) }
-        card.setOnLongClickListener { callbacks.onMore(song); true }
     }
 
     private fun installPressAnimation(view: View) {
@@ -311,6 +552,11 @@ class SongListAdapter(
     companion object {
         const val FOCUS_PREFIX = "focus:song:"
         private val SINGLE_COLUMN_MODES = setOf("rank", "ordered", "downloads", "sang")
+        private val RANK_BADGES = intArrayOf(
+            R.drawable.ic_rank_order_1,
+            R.drawable.ic_rank_order_2,
+            R.drawable.ic_rank_order_3,
+        )
 
         private fun songKey(song: Song): String =
             (song.id ?: song.dbId ?: song.filename ?: "${song.title}|${song.singer}").toString()

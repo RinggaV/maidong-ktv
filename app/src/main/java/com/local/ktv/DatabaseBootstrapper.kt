@@ -163,13 +163,10 @@ object DatabaseBootstrapper {
         Log.w(TAG, "Database download failed: $chain | $diagnose")
 
         if (isNoSpaceError(error)) {
-            // ⚠️ 不能只看异常消息就断言"空间不足"：inode 耗尽 / 配额 / ROM 限制同样报 ENOSPC，
-            // 而 usableSpace 可能还显示好几 GB（本机实测：报空间不足时可用 6.04GB）。
-            // 用真实写入探针区分"真的写不进去" vs "其实能写"。
-            val probe = runCatching { AppPaths.probeWrite(target.parentFile!!) }.getOrDefault("?")
+            // AppPaths.diagnose() 已完成 8MB 写入探针，复用其结果避免重复写 8MB+fsync。
             return IllegalStateException(
-                "曲库写入被系统拒绝（探针 $probe，可用 ${formatSize(free)}，" +
-                    "${SongCacheGuard.stats()}）\n原始错误：$chain",
+                "曲库写入被系统拒绝（可用 ${formatSize(free)}，${SongCacheGuard.stats()}）\n" +
+                    "诊断：$diagnose\n原始错误：$chain",
                 error,
             )
         }

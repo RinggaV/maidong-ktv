@@ -4,7 +4,10 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 麦克风输入激活器。
@@ -26,11 +29,12 @@ class MicActivator {
     private val tag = "MicActivator"
     private var record: AudioRecord? = null
     private var thread: Thread? = null
+    private val generation = AtomicInteger(0)
     @Volatile private var running = false
     @Volatile private var paused = false
 
-    /** 期望优先使用的输入设备; null = 跟随系统默认(自动切到外接)。 */
-    @Volatile private var preferredInput: AudioDeviceInfo? = null
+    /** 期望优先使用的输入设备(API 23+ AudioDeviceInfo); 用 Any? 避免 API 19–22 类验证异常。 */
+    @Volatile private var preferredInput: Any? = null
 
     val isActive: Boolean get() = running && !paused
 
@@ -47,6 +51,7 @@ class MicActivator {
     @Synchronized
     fun restart() {
         if (!running || paused) return
+        generation.incrementAndGet()
         releaseInternal()
         thread?.interrupt()
         thread = null
@@ -55,14 +60,15 @@ class MicActivator {
 
     /** 指定首选输入设备(传入 null 恢复跟随系统默认)。 */
     @Synchronized
-    fun setPreferredInput(device: AudioDeviceInfo?) {
+    fun setPreferredInput(device: Any?) {
         preferredInput = device
         restart()
     }
 
     @Synchronized
     private fun spawnThread() {
-        thread = Thread({ readLoop() }, "mic-activator").also { it.isDaemon = true; it.start() }
+        val gen = generation.incrementAndGet()
+        thread = Thread({ readLoop(gen) }, "mic-activator").also { it.isDaemon = true; it.start() }
     }
 
     /** 暂停占用(例如要使用 MediaRecorder 录音时), 保留重开能力。 */
@@ -70,6 +76,7 @@ class MicActivator {
     fun pause() {
         if (!running) return
         paused = true
+        generation.incrementAndGet()
         releaseInternal()
         thread?.interrupt()
         thread = null
@@ -89,14 +96,15 @@ class MicActivator {
     fun stop() {
         running = false
         paused = false
+        generation.incrementAndGet()
         releaseInternal()
         thread?.interrupt()
         thread = null
     }
 
-    private fun readLoop() {
+    private fun readLoop(gen: Int) {
         var consecutiveFails = 0
-        while (running && !paused) {
+        while (running && !paused && generation.get() == gen) {
             var recorder: AudioRecord? = null
             try {
                 val minBuffer = AudioRecord.getMinBufferSize(
@@ -120,16 +128,17 @@ class MicActivator {
                     sleepQuietly(5000)
                     continue
                 }
-                // Android 8.0+: 指定首选输入设备(如刚插入的外接麦克风), 避免仍占用内建。
+                // Android 6.0+(API 23+): 指定首选输入设备(如刚插入的外接麦克风), 避免仍占用内建。
                 val target = preferredInput
-                if (target != null && android.os.Build.VERSION.SDK_INT >= 26) {
-                    runCatching { recorder.setPreferredDevice(target) }
+                if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Api23Helper.applyPreferredDevice(recorder, target)
                 }
+                if (generation.get() != gen) break
                 record = recorder
                 recorder.startRecording()
                 val buffer = ByteArray(minBuffer.coerceAtLeast(4096))
                 consecutiveFails = 0
-                while (running && !paused) {
+                while (running && !paused && generation.get() == gen) {
                     // 丢弃读到的数据, 目的仅是让麦克风输入通道保持打开。
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read < 0) {
@@ -159,6 +168,14 @@ class MicActivator {
 
     private fun sleepQuietly(ms: Long) {
         try { Thread.sleep(ms) } catch (ignored: InterruptedException) { Thread.currentThread().interrupt() }
+    }
+
+    @RequiresApi(23)
+    private object Api23Helper {
+        fun applyPreferredDevice(recorder: AudioRecord, target: Any) {
+            val info = target as? AudioDeviceInfo ?: return
+            runCatching { recorder.setPreferredDevice(info) }
+        }
     }
 }
 

@@ -35,16 +35,17 @@ object RandomPlayQueue {
     private val random = java.util.Random()
 
     /** 当前是第几轮（从 1 开始）。 */
-    var cycle: Int = 0
+    @Volatile var cycle: Int = 0
         private set
 
     /** 清单里还剩几首。 */
-    val remaining: Int get() = pending.size
+    val remaining: Int @Synchronized get() = pending.size
 
     /** 本轮已播几首。 */
-    val playedInCycle: Int get() = playedIds.size
+    val playedInCycle: Int @Synchronized get() = playedIds.size
 
     /** 清空清单（App 退出时调用）。 */
+    @Synchronized
     fun clear() {
         pending.clear()
         playedIds.clear()
@@ -55,12 +56,14 @@ object RandomPlayQueue {
     }
 
     /** 某首在本会话内播放完毕的次数。 */
+    @Synchronized
     fun playCount(id: String): Int = playCounts[id] ?: 0
 
     /** 这首是不是当前正在播的公放清单曲目。 */
     fun isCurrentTrack(song: Song): Boolean = KtvStore.stableId(song) == lastStartedId
 
     /** 开始播放某首随机曲目时登记（立即计入本轮已播，保证被打断也不会重复）。 */
+    @Synchronized
     fun markStarted(song: Song) {
         val id = KtvStore.stableId(song)
         lastStartedId = id
@@ -68,6 +71,7 @@ object RandomPlayQueue {
     }
 
     /** 某首随机曲目播放完毕：计数 +1。 */
+    @Synchronized
     fun markFinished(song: Song): Int {
         val id = KtvStore.stableId(song)
         lastStartedId = ""
@@ -83,8 +87,9 @@ object RandomPlayQueue {
      * @param avoidId 尽量避开的曲目 id（通常是刚刚播完的那首）
      * @return 下一首；曲库为空时返回 null
      */
+    @Synchronized
     fun next(candidates: List<Song>, avoidId: String? = null): Song? {
-        refresh(candidates)
+        refresh(candidates, avoidId)
         val available = LinkedHashMap<String, Song>()
         candidates.forEach { available[KtvStore.stableId(it)] = it }
 
@@ -110,12 +115,12 @@ object RandomPlayQueue {
     /**
      * 与当前曲库对齐：剔除已不存在的曲目，并把新出现的曲目随机插入清单。
      */
-    private fun refresh(candidates: List<Song>) {
+    private fun refresh(candidates: List<Song>, avoidId: String?) {
         val currentIds = candidates.map { KtvStore.stableId(it) }.toSet()
 
         if (knownIds.isEmpty() && pending.isEmpty()) {
-            // 第一次使用：整库打乱作为第一轮清单。
-            startNewCycle(candidates.associateBy { KtvStore.stableId(it) }, null)
+            // 第一次使用：整库打乱作为第一轮清单，同时避开刚刚唱完的曲目。
+            startNewCycle(candidates.associateBy { KtvStore.stableId(it) }, avoidId)
             return
         }
 

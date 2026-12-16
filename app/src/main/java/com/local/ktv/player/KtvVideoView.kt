@@ -70,10 +70,10 @@ class KtvVideoView @JvmOverloads constructor(
         surfaceView.setVideoSize(width, height)
     }
 
-    internal fun installSurfaceCallback(callback: SurfaceHolder.Callback) {
+    internal fun installSurfaceCallback(callback: SurfaceHolder.Callback?) {
         surfaceCallback?.let(surfaceView.holder::removeCallback)
         surfaceCallback = callback
-        surfaceView.holder.addCallback(callback)
+        callback?.let(surfaceView.holder::addCallback)
     }
 
     internal fun currentHolder(): SurfaceHolder = surfaceView.holder
@@ -110,6 +110,15 @@ class KtvPlaybackEngine(context: Context) {
     private companion object {
         const val TAG = "KtvPlaybackEngine"
         const val FFP_PROP_FLOAT_PLAYBACK_PITCH = 10008
+        val setPropertyFloatMethod: java.lang.reflect.Method? by lazy {
+            runCatching {
+                IjkMediaPlayer::class.java.getDeclaredMethod(
+                    "_setPropertyFloat",
+                    Int::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                ).apply { isAccessible = true }
+            }.getOrNull()
+        }
     }
 
     private var ijkPlayer: IjkMediaPlayer? = null
@@ -146,6 +155,12 @@ class KtvPlaybackEngine(context: Context) {
     }
 
     fun attach(view: KtvVideoView) {
+        if (targetView !== view) {
+            targetView?.let { old ->
+                old.installSurfaceCallback(null)
+                old.keepScreenOn = false
+            }
+        }
         targetView = view
         view.bind(this)
         view.keepScreenOn = true
@@ -254,12 +269,7 @@ class KtvPlaybackEngine(context: Context) {
     private fun applyTone(player: IjkMediaPlayer) {
         val pitch = 1.0f + toneStep * 0.08f
         runCatching {
-            val method = IjkMediaPlayer::class.java.getDeclaredMethod(
-                "_setPropertyFloat",
-                Int::class.javaPrimitiveType,
-                Float::class.javaPrimitiveType,
-            )
-            method.isAccessible = true
+            val method = setPropertyFloatMethod ?: return
             method.invoke(player, FFP_PROP_FLOAT_PLAYBACK_PITCH, pitch)
             Log.i(TAG, "tone step=$toneStep pitch=$pitch")
         }.onFailure { Log.e(TAG, "Cannot apply tone step=$toneStep", it) }
@@ -268,8 +278,9 @@ class KtvPlaybackEngine(context: Context) {
     fun selectAudioTrack(original: Boolean): Boolean = runCatching {
         val ijk = ijkPlayer
         if (ijk != null) {
-            val audioTracks = ijk.trackInfo.indices.filter {
-                ijk.trackInfo[it].trackType == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO
+            val tracks = ijk.trackInfo ?: return@runCatching false
+            val audioTracks = tracks.indices.filter {
+                tracks[it].trackType == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO
             }
             if (audioTracks.size < 2) {
                 Log.i(TAG, "audio track switch unavailable tracks=$audioTracks original=$original")
@@ -323,7 +334,14 @@ class KtvPlaybackEngine(context: Context) {
         startWhenPrepared = false
         prepared = false
         releaseIjk()
+        targetView?.let { old ->
+            old.installSurfaceCallback(null)
+            old.keepScreenOn = false
+        }
         targetView = null
+        preparedListener = null
+        completionListener = null
+        errorListener = null
     }
 
     private fun ensureIjkPlayer(): IjkMediaPlayer? {
@@ -331,11 +349,11 @@ class KtvPlaybackEngine(context: Context) {
         return runCatching {
             IjkMediaPlayer().also {
                 ijkPlayer = it
-                com.local.ktv.AppPaths.removeNativeLegacyLogDirectory()
-                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                    { com.local.ktv.AppPaths.removeNativeLegacyLogDirectory() },
-                    1_500L,
-                )
+                Thread({
+                    runCatching { com.local.ktv.AppPaths.removeNativeLegacyLogDirectory() }
+                    try { Thread.sleep(1_500L) } catch (_: InterruptedException) { return@Thread }
+                    runCatching { com.local.ktv.AppPaths.removeNativeLegacyLogDirectory() }
+                }, "ijk-legacy-log-clean").also { t -> t.isDaemon = true; t.start() }
             }
         }
             .onFailure { Log.e(TAG, "Cannot create IJK player", it) }

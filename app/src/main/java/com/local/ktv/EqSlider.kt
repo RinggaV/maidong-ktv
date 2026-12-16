@@ -79,13 +79,17 @@ class EqSlider(context: Context) : View(context) {
     var onInteractionFinished: (() -> Unit)? = null
 
     private var dragging = false
+    private val trackRect = RectF()
+    private val fillRect = RectF()
+    private val focusRect = RectF()
 
     init {
         isFocusable = true
-        isFocusableInTouchMode = true
         isClickable = true
         // 自绘控件：禁止 TvFocusStyler 用不透明渐变覆盖背景（自己画焦点/调节描边）。
         TvFocusStyler.suppressFill(this)
+        // suppressFill 会把 isFocusableInTouchMode 设为 false，触控拖动需要重新打开。
+        isFocusableInTouchMode = true
     }
 
     fun setRange(minValue: Float, maxValue: Float, steps: Int, zeroLine: Boolean = false) {
@@ -100,25 +104,30 @@ class EqSlider(context: Context) : View(context) {
 
     fun setLevel(value: Float, notify: Boolean = false) {
         val clamped = value.coerceIn(minValue, maxValue)
-        if (clamped == level) {
-            invalidate()
-            return
-        }
+        if (clamped == level) return
         level = clamped
         invalidate()
         if (notify) onLevelChanged?.invoke(level, true)
     }
 
-    private fun stepSize(): Float = (maxValue - minValue) / steps
+    private fun stepSize(): Float {
+        val span = maxValue - minValue
+        return if (span <= 0f) 1f else span / steps
+    }
 
-    private fun valueToRatio(value: Float): Float =
-        ((value - minValue) / (maxValue - minValue)).coerceIn(0f, 1f)
+    private fun valueToRatio(value: Float): Float {
+        val span = maxValue - minValue
+        return if (span <= 0f) 0f else ((value - minValue) / span).coerceIn(0f, 1f)
+    }
 
     private fun ratioToValue(ratio: Float): Float {
-        val raw = minValue + ratio.coerceIn(0f, 1f) * (maxValue - minValue)
+        val span = maxValue - minValue
+        if (span <= 0f) return minValue
+        val raw = minValue + ratio.coerceIn(0f, 1f) * span
         // 吸附到刻度上，保证 0 一定落在某档（均衡器 0dB / 音量整数值）。
-        val ticks = Math.round((raw - minValue) / stepSize())
-        return (minValue + ticks * stepSize()).coerceIn(minValue, maxValue)
+        val step = stepSize()
+        val ticks = Math.round((raw - minValue) / step)
+        return (minValue + ticks * step).coerceIn(minValue, maxValue)
     }
 
     private fun trackLeft(): Float = paddingLeft + thumbRadius
@@ -134,15 +143,11 @@ class EqSlider(context: Context) : View(context) {
         val centerY = height / 2f
         val radius = trackHeight / 2f
 
-        canvas.drawRoundRect(
-            RectF(left, centerY - radius, right, centerY + radius),
-            radius,
-            radius,
-            trackPaint,
-        )
+        trackRect.set(left, centerY - radius, right, centerY + radius)
+        canvas.drawRoundRect(trackRect, radius, radius, trackPaint)
 
         // 0 参考线（均衡器频段）：从参考线填充到当前值。
-        val zeroRatio = if (showZeroLine) ((0f - minValue) / (maxValue - minValue)).coerceIn(0f, 1f) else 0f
+        val zeroRatio = if (showZeroLine) valueToRatio(0f) else 0f
         val zeroX = left + zeroRatio * (right - left)
         if (showZeroLine) {
             canvas.drawLine(zeroX, centerY - trackHeight, zeroX, centerY + trackHeight, zeroPaint)
@@ -151,20 +156,17 @@ class EqSlider(context: Context) : View(context) {
         val fillStart = minOf(zeroX, valueX)
         val fillEnd = maxOf(zeroX, valueX)
         if (fillEnd - fillStart > 1f) {
-            canvas.drawRoundRect(
-                RectF(fillStart, centerY - radius, fillEnd, centerY + radius),
-                radius,
-                radius,
-                fillPaint,
-            )
+            fillRect.set(fillStart, centerY - radius, fillEnd, centerY + radius)
+            canvas.drawRoundRect(fillRect, radius, radius, fillPaint)
         }
 
         canvas.drawCircle(valueX, centerY, thumbRadius, thumbPaint)
 
         if (isFocused) {
             val inset = 2f * density
+            focusRect.set(inset, inset, width - inset, height - inset)
             canvas.drawRoundRect(
-                RectF(inset, inset, width - inset, height - inset),
+                focusRect,
                 8f * density,
                 8f * density,
                 if (adjusting) adjustingPaint else focusPaint,

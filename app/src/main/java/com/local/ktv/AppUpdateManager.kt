@@ -127,16 +127,17 @@ object AppUpdateManager {
         progress: (Int) -> Unit,
         result: (Result<File>) -> Unit,
     ) {
+        val appContext = activity.applicationContext
         Thread({
             result(runCatching {
-                val directory = File(activity.externalCacheDir ?: activity.cacheDir, "updates").apply { mkdirs() }
+                val directory = File(appContext.externalCacheDir ?: appContext.cacheDir, "updates").apply { mkdirs() }
                 val name = release.apkName.ifBlank { "maidong-ktv-${release.version}.apk" }
                 val target = File(directory, name)
                 val partial = File(directory, "$name.download")
                 ensureSpace(directory, release.size, progress)
                 downloadFromMirrors(release.apkUrls, partial, release.size, progress)
                 try {
-                    verify(activity, partial, release)
+                    verify(appContext, partial, release)
                 } catch (error: Throwable) {
                     // 坏包必须删掉：否则下次会「复用已下载」再失败一次
                     runCatching { partial.delete() }
@@ -156,19 +157,19 @@ object AppUpdateManager {
     /**
      * 直接启动系统 Package Installer 安装 APK。
      *
-     * Android 8+ 不再手动跳转 Settings 权限列表 (TV 遥控器难以操作),
-     * 而是把 APK URI 交给系统安装器; 若缺少"允许安装未知应用"权限,
-     * 系统安装器会自动弹出授权对话框, 用户确认后即可继续安装。
+     * Android 7+(API 24+) 必须用 FileProvider content:// URI；
+     * Android 4.4–6.0(API 19–23) 的系统 PackageInstaller 不支持 content://，必须使用 file:// URI。
      */
     fun install(activity: Activity, apk: File) {
-        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apk)
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                // Android 7+ 允许系统安装器直接拿到 URI 权限, 无需 NEW_TASK
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apk)
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else {
+                setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive")
             }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         activity.startActivity(intent)
     }
@@ -415,7 +416,7 @@ object AppUpdateManager {
 
     // ---------------------------------------------------------------- 校验
 
-    private fun verify(activity: Activity, file: File, release: Release) {
+    private fun verify(context: android.content.Context, file: File, release: Release) {
         require(file.length() > 1_000_000L) { "下载的安装包不完整（${file.length()} 字节）" }
         if (release.size > 0) {
             require(file.length() == release.size) {
@@ -429,9 +430,9 @@ object AppUpdateManager {
         file.inputStream().use { input ->
             require(input.read() == 'P'.code && input.read() == 'K'.code) { "下载内容不是 APK" }
         }
-        val info = activity.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
         require(info != null) { "安装包解析失败" }
-        require(info.packageName == activity.packageName) { "安装包应用标识不匹配" }
+        require(info.packageName == context.packageName) { "安装包应用标识不匹配" }
         if (release.versionCode > 0) {
             require(info.versionCode == release.versionCode) {
                 "安装包版本不符：${info.versionCode} != ${release.versionCode}"

@@ -3,60 +3,133 @@ package com.local.ktv
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.util.Log
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
+    private val dbLock = ReentrantReadWriteLock()
     private var sourceFile: File? = initialSourceFile
     private var database: SQLiteDatabase? = null
-    private var available = false
-    private var cdnPath = DEFAULT_CDN_PATH
+    @Volatile private var available = false
+    @Volatile private var cdnPath = DEFAULT_CDN_PATH
 
-    fun open(): Boolean {
-        if (database != null) return isAvailable()
-        val file = (sourceFile?.takeIf { it.exists() } ?: findDatabaseFile()) ?: return false
+    // 只读曲库打开期间不变的基础统计与维度列表，避免重复扫描 67 万行索引。
+    @Volatile private var cachedSongCount: Int? = null
+    @Volatile private var cachedTotalSingerCount: Int? = null
+    @Volatile private var cachedLanguages: List<String>? = null
+    @Volatile private var cachedRankPlaylists: List<Array<String?>>? = null
+
+    fun open(): Boolean = dbLock.write {
+        if (database != null) return@write isAvailable()
+        val file = (sourceFile?.takeIf { it.exists() } ?: findDatabaseFile()) ?: return@write false
         sourceFile = file
+        clearMetadataCaches()
         available = runCatching {
-            database = SQLiteDatabase.openDatabase(
+            val opened = SQLiteDatabase.openDatabase(
                 file.absolutePath,
                 null,
                 SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
             )
-            database?.isOpen == true
+            configureReadOnlyPragmas(opened)
+            database = opened
+            opened.isOpen
         }.onFailure { Log.e(TAG, "打开曲库数据库失败: ${file.absolutePath}", it) }.getOrDefault(false)
-        if (available) cdnPath = readCdnPath()
-        return available
+        if (available) cdnPath = readCdnPathLocked()
+        available
     }
 
-    fun close() {
+    private fun configureReadOnlyPragmas(db: SQLiteDatabase) {
+        // 1) 临时排序表全部放内存，避免拼音/歌手查询在老设备慢速 eMMC 上落盘建 B-tree。
+        execPragma(db, "PRAGMA temp_store = MEMORY")
+        // 2) 按堆上限自适应调整页缓存（低内存老盒子 8MB，常规设备 16MB）。
+        val cacheKb = if (Runtime.getRuntime().maxMemory() >= 192L * 1024L * 1024L) 16_384 else 8_192
+        execPragma(db, "PRAGMA cache_size = -$cacheKb")
+        execPragma(db, "PRAGMA query_only = ON")
+        // 3) 仅在 64 位设备启用温和 mmap，避免占用 32 位老盒子的虚拟地址空间。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) {
+            execPragma(db, "PRAGMA mmap_size = 16777216")
+        }
+    }
+
+    private fun execPragma(db: SQLiteDatabase, sql: String) {
+        runCatching { db.rawQuery(sql, null).use { it.moveToFirst() } }
+    }
+
+    fun close() = dbLock.write {
         runCatching { database?.close() }
         database = null
         available = false
         cdnPath = DEFAULT_CDN_PATH
+        clearMetadataCaches()
+    }
+
+    private fun clearMetadataCaches() {
+        cachedSongCount = null
+        cachedTotalSingerCount = null
+        cachedLanguages = null
+        cachedRankPlaylists = null
     }
 
     fun isAvailable(): Boolean = available && database?.isOpen == true
 
     fun dbFile(): File? = sourceFile
 
-    fun songCount(): Int = count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
+    /** 后台预热热歌与歌星头部索引页，缩短首次搜索的冷态 I/O 延迟。 */
+    fun warmUp() {
+        if (!isAvailable()) return
+        runCatching {
+            rows(
+                "SELECT id FROM songs WHERE deleted_at IS NULL $RECOMMEND_ORDER LIMIT 20",
+                null,
+            ) { it.getString(0) }
+            rows(
+                "SELECT id FROM singers WHERE deleted_at IS NULL AND name != '' ORDER BY local_hot_score DESC, hot_score DESC LIMIT 20",
+                null,
+            ) { it.getString(0) }
+        }
+    }
 
-    fun singerCount(): Int = count("SELECT COUNT(*) FROM singers WHERE deleted_at IS NULL AND name != ''")
+    fun songCount(): Int {
+        cachedSongCount?.let { return it }
+        val total = count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
+        if (total > 0) cachedSongCount = total
+        return total
+    }
+
+    fun singerCount(): Int {
+        cachedTotalSingerCount?.let { return it }
+        val total = count("SELECT COUNT(*) FROM singers WHERE deleted_at IS NULL AND name != '' AND name != '#0000FF'")
+        if (total > 0) cachedTotalSingerCount = total
+        return total
+    }
 
     fun getCloudUrl(musicno: String): String? {
-        // 官方曲库无 cloud_url 冗余列；歌曲下载地址由 JS 桥(w.w345.my)实时解析。
+        // 官方曲库无 cloud_url 冗余列；歌曲下载地址由 JS 桥实时解析。
         return null
     }
 
-    fun searchSongs(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> {
+    @JvmOverloads
+    fun searchSongs(
+        keyword: String?,
+        offset: Int,
+        limit: Int,
+        language: String? = null,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
         // 拉丁关键词（拼音/英文）走「拆查询 + 内存归并」：
         // 中低端盒子的 SQLite 规划器不会做 OR 多索引合并，`(name_cap GLOB ? OR name_full GLOB ?)`
         // 会退化成 71 万行全表扫描（Android 9 实测无匹配也要 53 秒）。
-        if (query.all { it.code < 128 } && (language.isNullOrEmpty() || language == "全部")) {
-            return searchSongsByPrefix(query, offset, limit)
+        if (query.all { it.code < 128 }) {
+            return searchSongsByPrefix(query, offset, limit, language, signal)
         }
         val args = mutableListOf<String>()
         val condition = songKeywordCondition(query, args)
@@ -68,33 +141,46 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }
         args += limit.toString()
         args += offset.toString()
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL " +
+        // 严格对齐 idx_rec_score 复合索引序（去掉末尾 s.name ASC），使中文 LIKE 可按索引早停、避免全量临时排序；
+        // 同时将 singer_names 关联子查询推迟到 LIMIT 之后执行，只对最终返回的 10–20 条记录查歌手名。
+        return deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL " +
                 "AND $condition$languageCondition " +
-                "$RECOMMEND_ORDER, s.name ASC LIMIT ? OFFSET ?",
+                "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
             args.toTypedArray(),
+            signal,
         )
     }
 
     /**
-     * 拉丁前缀检索：name_cap / name_full 各查一条（都能走索引），再按同一排序规则归并。
+     * 拉丁前缀检索：name_cap / name_full 各查一条（都能走索引且延迟取歌手名），再按同一排序规则归并。
      *
-     * 结果与原来的 `(name_cap GLOB ? OR name_full GLOB ?)` **逐条一致**（2026-12-05 用 10 个关键词
-     * × 3 组分页在真实库上比对，0 差异），但耗时从 0.13s 降到 0.007s（主机），
-     * 盒子从「53 秒/卡死」降到可用。
+     * 支持可选语种过滤与 CancellationSignal 中止，主机耗时 <10ms、老盒子由 53s 降至瞬时。
      */
-    private fun searchSongsByPrefix(query: String, offset: Int, limit: Int): MutableList<Song> {
-        val pattern = query.uppercase(Locale.ROOT).replace("[", "[[]") + "*"
+    private fun searchSongsByPrefix(
+        query: String,
+        offset: Int,
+        limit: Int,
+        language: String? = null,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> {
+        val pattern = escapeGlobLiteral(query.uppercase(Locale.ROOT)) + "*"
         val need = (offset + limit).coerceAtLeast(limit)
-        val byCap = songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.name_cap GLOB ? " +
+        val hasLang = !language.isNullOrEmpty() && language != "全部"
+        val langSql = if (hasLang) " AND s.lang=?" else ""
+        val capArgs = if (hasLang) arrayOf(pattern, language!!, need.toString()) else arrayOf(pattern, need.toString())
+        val byCap = deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND s.name_cap GLOB ?$langSql " +
                 "$RECOMMEND_ORDER, s.name ASC LIMIT ?",
-            arrayOf(pattern, need.toString()),
+            capArgs,
+            signal,
         )
-        val byFull = songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.name_full GLOB ? " +
+        if (signal?.isCanceled == true) return mutableListOf()
+        val byFull = deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND s.name_full GLOB ?$langSql " +
                 "$RECOMMEND_ORDER, s.name ASC LIMIT ?",
-            arrayOf(pattern, need.toString()),
+            capArgs,
+            signal,
         )
         if (byCap.isEmpty() && byFull.isEmpty()) return mutableListOf()
         val seen = HashSet<String>(byCap.size + byFull.size)
@@ -114,19 +200,33 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }
     }
 
-    fun searchSongCount(keyword: String?, language: String? = null): Int {
+    @JvmOverloads
+    fun searchSongCount(
+        keyword: String?,
+        language: String? = null,
+        signal: CancellationSignal? = null,
+    ): Int {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return 0
-        // 拉丁关键词同 [searchSongsByPrefix]：拆开各自走索引，再用 UNION 去重计数。
+        // 拉丁关键词同 [searchSongsByPrefix]：拆开各自走索引，再用 UNION 去重计数（带 LIMIT 早停）。
         // 否则这个 COUNT 本身就是一次全表扫描，翻页时会再卡一次。
-        if (query.all { it.code < 128 } && (language.isNullOrEmpty() || language == "全部")) {
-            val pattern = query.uppercase(Locale.ROOT).replace("[", "[[]") + "*"
+        if (query.all { it.code < 128 }) {
+            val pattern = escapeGlobLiteral(query.uppercase(Locale.ROOT)) + "*"
+            val hasLang = !language.isNullOrEmpty() && language != "全部"
+            val langSql = if (hasLang) " AND lang=?" else ""
+            val args = if (hasLang) {
+                arrayOf(pattern, language!!, pattern, language, SEARCH_COUNT_CAP.toString())
+            } else {
+                arrayOf(pattern, pattern, SEARCH_COUNT_CAP.toString())
+            }
             return count(
                 "SELECT COUNT(*) FROM (" +
-                    "SELECT id FROM songs WHERE deleted_at IS NULL AND name_cap GLOB ? " +
-                    "UNION SELECT id FROM songs WHERE deleted_at IS NULL AND name_full GLOB ?)",
-                arrayOf(pattern, pattern),
-            ).coerceAtMost(SEARCH_COUNT_CAP)
+                    "SELECT id FROM songs WHERE deleted_at IS NULL AND name_cap GLOB ?$langSql " +
+                    "UNION SELECT id FROM songs WHERE deleted_at IS NULL AND name_full GLOB ?$langSql " +
+                    "LIMIT ?)",
+                args,
+                signal,
+            )
         }
         val args = mutableListOf<String>()
         val condition = songKeywordCondition(query, args, tableAlias = "")
@@ -142,10 +242,17 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "SELECT COUNT(*) FROM (SELECT 1 FROM songs WHERE deleted_at IS NULL " +
                 "AND $condition$languageCondition LIMIT ?)",
             args.toTypedArray(),
+            signal,
         )
     }
 
-    fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+    @JvmOverloads
+    fun searchSongsBySingerKeyword(
+        keyword: String?,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
         val singerArgs = mutableListOf<String>()
@@ -155,37 +262,42 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
-        // 先解出歌手 id，再经 ssr(singer_id) → songs(id) 索引反查歌曲。
-        // 原来的 EXISTS 是**逐首歌**执行歌手子查询：命中歌手多时能靠 LIMIT 提前结束，
-        // 但命中歌手少（如查 LOVE*）就要扫完 71 万行（实测 45 秒，单连接库会堵住所有请求）。
+        // 先解出歌手 id，再按窄/宽匹配自适应走最优索引路径，并延迟到 LIMIT 后才取 singer_names。
         val ids = rows(
             "SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition LIMIT 501",
             singerArgs.toTypedArray(),
+            signal,
         ) { cursor -> cursor.getString(0) }.filterNotNull().filter(String::isNotEmpty)
-        if (ids.isEmpty()) return mutableListOf()
+        if (ids.isEmpty() || signal?.isCanceled == true) return mutableListOf()
         if (ids.size <= 500) {
-            // 窄匹配（≤500 名歌手）：IN + 索引反查，实测 0.02s。
+            // 窄匹配（≤500 名歌手）：IN + ssr(singer_id) 索引反查，实测 0.02s。
             val placeholders = List(ids.size) { "?" }.joinToString(",")
-            return songs(
-                "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
+            return deferredSongs(
+                "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
                     "SELECT ssr.song_id FROM song_singer_relations ssr " +
                     "WHERE ssr.singer_id IN ($placeholders)) " +
-                    "$RECOMMEND_ORDER, s.name ASC LIMIT ? OFFSET ?",
+                    "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
                 (ids + limit.toString() + offset.toString()).toTypedArray(),
+                signal,
             )
         }
-        // 宽匹配（>500 名歌手）：命中歌曲极多，EXISTS 可以靠 LIMIT 提前结束，反而快。
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
+        // 宽匹配（>500 名歌手）：命中歌曲极多，按推荐序索引顺序扫描 + EXISTS 靠 LIMIT 早停。
+        return deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
                 "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
                 "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCondition) " +
                 "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
             (singerArgs + limit.toString() + offset.toString()).toTypedArray(),
+            signal,
         )
     }
 
-    fun searchSongsBySingerKeywordCount(keyword: String?): Int {
+    @JvmOverloads
+    fun searchSongsBySingerKeywordCount(
+        keyword: String?,
+        signal: CancellationSignal? = null,
+    ): Int {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return 0
         val singerArgs = mutableListOf<String>()
@@ -195,34 +307,37 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             listOf("name", "name_cap", "name_full", "name_trim"),
             singerArgs,
         )
-        // 计数用「关联表 DISTINCT」而不是对 songs 跑 EXISTS：后者无论宽窄都要扫全表
-        //（实测 LOVE* 17s / Z* 29s），前者全场景 ≤0.2s。
+        // 计数用「关联表 DISTINCT + LIMIT」而不是对 songs 跑 EXISTS：后者无论宽窄都要扫全表，
+        // 前者全场景 ≤0.2s。
         return count(
             "SELECT COUNT(*) FROM (SELECT DISTINCT ssr.song_id FROM song_singer_relations ssr " +
                 "WHERE ssr.singer_id IN (" +
                 "SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND $singerCondition) " +
                 "LIMIT ${SEARCH_COUNT_CAP + 1})",
             singerArgs.toTypedArray(),
+            signal,
         )
     }
 
+    @JvmOverloads
     fun searchSingers(
         keyword: String?,
         area: String?,
         type: String?,
         offset: Int,
         limit: Int,
+        signal: CancellationSignal? = null,
     ): MutableList<Array<String?>> {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return singers(area, type, offset, limit)
+        if (query.isEmpty()) return singers(area, type, offset, limit, signal)
         val args = mutableListOf<String>()
         val condition = textKeywordCondition(query, "", listOf("name", "name_cap", "name_full", "name_trim"), args)
         val filters = StringBuilder()
-        if (!area.isNullOrEmpty()) {
+        if (!area.isNullOrEmpty() && area != "全部") {
             filters.append(" AND area=?")
             args += area
         }
-        if (!type.isNullOrEmpty()) {
+        if (!type.isNullOrEmpty() && type != "全部") {
             filters.append(" AND type=?")
             args += type
         }
@@ -233,6 +348,7 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
                 "WHERE deleted_at IS NULL AND name != '' AND name != '#0000FF' AND $condition$filters " +
                 "ORDER BY local_hot_score DESC, hot_score DESC, name ASC LIMIT ? OFFSET ?",
             args.toTypedArray(),
+            signal,
         ) { cursor ->
             arrayOf(
                 cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3),
@@ -241,17 +357,23 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }
     }
 
-    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int {
+    @JvmOverloads
+    fun searchSingerCount(
+        keyword: String?,
+        area: String?,
+        type: String?,
+        signal: CancellationSignal? = null,
+    ): Int {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return singerCount(area, type)
+        if (query.isEmpty()) return singerCount(area, type, signal)
         val args = mutableListOf<String>()
         val condition = textKeywordCondition(query, "", listOf("name", "name_cap", "name_full", "name_trim"), args)
         val filters = StringBuilder()
-        if (!area.isNullOrEmpty()) {
+        if (!area.isNullOrEmpty() && area != "全部") {
             filters.append(" AND area=?")
             args += area
         }
-        if (!type.isNullOrEmpty()) {
+        if (!type.isNullOrEmpty() && type != "全部") {
             filters.append(" AND type=?")
             args += type
         }
@@ -259,62 +381,93 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "SELECT COUNT(*) FROM singers WHERE deleted_at IS NULL AND name != '' AND name != '#0000FF' " +
                 "AND $condition$filters",
             args.toTypedArray(),
+            signal,
         )
     }
 
-    fun hotSongs(offset: Int, limit: Int): MutableList<Song> = songs(
-        "$SONG_SELECT WHERE s.deleted_at IS NULL $RECOMMEND_ORDER LIMIT ? OFFSET ?",
+    @JvmOverloads
+    fun hotSongs(offset: Int, limit: Int, signal: CancellationSignal? = null): MutableList<Song> = deferredSongs(
+        "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL $RECOMMEND_ORDER LIMIT ? OFFSET ?",
         pageArgs(limit, offset),
+        signal,
     )
 
-    fun hdSongs(offset: Int, limit: Int): MutableList<Song> = songs(
-        "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.name LIKE '%(HD)%' " +
+    fun hdSongs(offset: Int, limit: Int): MutableList<Song> = deferredSongs(
+        "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND s.name LIKE '%(HD)%' " +
             "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
         pageArgs(limit, offset),
     )
 
-    fun quickSongs(limit: Int): MutableList<Song> = songs(
-        "$SONG_SELECT WHERE s.deleted_at IS NULL LIMIT ?",
+    fun quickSongs(limit: Int): MutableList<Song> = deferredSongs(
+        "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL LIMIT ?",
         arrayOf(limit.toString()),
     )
 
-    fun songsByLanguage(language: String?, offset: Int, limit: Int): MutableList<Song> {
-        if (language.isNullOrEmpty() || language == "全部") return hotSongs(offset, limit)
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.lang=? $RECOMMEND_ORDER LIMIT ? OFFSET ?",
+    @JvmOverloads
+    fun songsByLanguage(
+        language: String?,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> {
+        if (language.isNullOrEmpty() || language == "全部") return hotSongs(offset, limit, signal)
+        return deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND s.lang=? $RECOMMEND_ORDER LIMIT ? OFFSET ?",
             arrayOf(language, limit.toString(), offset.toString()),
+            signal,
         )
     }
 
-    fun countByLanguage(language: String?): Int = if (language.isNullOrEmpty() || language == "全部") {
-        songCount()
-    } else {
-        count(
-            "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND lang=?",
-            arrayOf(language),
-        )
-    }
+    @JvmOverloads
+    fun countByLanguage(language: String?, signal: CancellationSignal? = null): Int =
+        if (language.isNullOrEmpty() || language == "全部") {
+            songCount()
+        } else {
+            count(
+                "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND lang=?",
+                arrayOf(language),
+                signal,
+            )
+        }
 
-    fun songsByWordCount(wordCount: Int, offset: Int, limit: Int): MutableList<Song> {
-        if (wordCount <= 0) return hotSongs(offset, limit)
+    @JvmOverloads
+    fun songsByWordCount(
+        wordCount: Int,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> {
+        if (wordCount <= 0) return hotSongs(offset, limit, signal)
         val condition = if (wordCount >= 6) "s.name_len >= 6" else "s.name_len = $wordCount"
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND $condition $RECOMMEND_ORDER LIMIT ? OFFSET ?",
+        return deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL AND $condition $RECOMMEND_ORDER LIMIT ? OFFSET ?",
             pageArgs(limit, offset),
+            signal,
         )
     }
 
-    fun countByWordCount(wordCount: Int): Int {
+    @JvmOverloads
+    fun countByWordCount(wordCount: Int, signal: CancellationSignal? = null): Int {
         if (wordCount <= 0) return songCount()
         val condition = if (wordCount >= 6) "name_len >= 6" else "name_len = $wordCount"
-        return count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND $condition")
+        return count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND $condition", null, signal)
     }
 
-    fun languages(): MutableList<String> = stringRows(
-        "SELECT name FROM song_langs WHERE deleted_at IS NULL ORDER BY sort_no ASC",
-    )
+    fun languages(): MutableList<String> {
+        cachedLanguages?.let { return it.toMutableList() }
+        val result = stringRows("SELECT name FROM song_langs WHERE deleted_at IS NULL ORDER BY sort_no ASC")
+        if (result.isNotEmpty()) cachedLanguages = result.toList()
+        return result
+    }
 
-    fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+    @JvmOverloads
+    fun singers(
+        area: String?,
+        type: String?,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Array<String?>> {
         val args = mutableListOf<String>()
         val sql = StringBuilder(
             "SELECT id, name, type, area, hot_score, image FROM singers " +
@@ -324,7 +477,7 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         sql.append("ORDER BY local_hot_score DESC, hot_score DESC, name ASC LIMIT ? OFFSET ?")
         args += limit.toString()
         args += offset.toString()
-        return rows(sql.toString(), args.toTypedArray()) { cursor ->
+        return rows(sql.toString(), args.toTypedArray(), signal) { cursor ->
             arrayOf(
                 cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3),
                 cursor.getInt(4).toString(), resolveSingerImageUrl(cursor.getString(5)),
@@ -332,66 +485,89 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }
     }
 
-    fun singerCount(area: String?, type: String?): Int {
+    @JvmOverloads
+    fun singerCount(area: String?, type: String?, signal: CancellationSignal? = null): Int {
+        if ((area.isNullOrEmpty() || area == "全部") && (type.isNullOrEmpty() || type == "全部")) {
+            return singerCount()
+        }
         val args = mutableListOf<String>()
         val sql = StringBuilder(
             "SELECT COUNT(*) FROM singers WHERE deleted_at IS NULL AND name != '' AND name != '#0000FF' ",
         )
         appendSingerFilters(sql, args, area, type)
-        return count(sql.toString(), args.toTypedArray())
+        return count(sql.toString(), args.toTypedArray(), signal)
     }
 
-    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> = songs(
-        "$SONG_SELECT INNER JOIN song_singer_relations ssr ON s.id=ssr.song_id " +
+    @JvmOverloads
+    fun songsBySinger(
+        singerId: String,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> = deferredSongs(
+        "$SONG_INNER_SELECT INNER JOIN song_singer_relations ssr ON s.id=ssr.song_id " +
             "WHERE ssr.singer_id=? AND s.deleted_at IS NULL " +
             "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
         arrayOf(singerId, limit.toString(), offset.toString()),
+        signal,
     )
 
-    fun countSongsBySinger(singerId: String): Int = count(
+    @JvmOverloads
+    fun countSongsBySinger(singerId: String, signal: CancellationSignal? = null): Int = count(
         "SELECT COUNT(*) FROM song_singer_relations ssr INNER JOIN songs s ON s.id=ssr.song_id " +
             "WHERE ssr.singer_id=? AND s.deleted_at IS NULL",
         arrayOf(singerId),
+        signal,
     )
 
+    @JvmOverloads
     fun searchSongsBySinger(
         singerId: String,
         keyword: String?,
         offset: Int,
         limit: Int,
+        signal: CancellationSignal? = null,
     ): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return songsBySinger(singerId, offset, limit)
+        if (query.isEmpty()) return songsBySinger(singerId, offset, limit, signal)
         val args = mutableListOf(singerId)
         val condition = songKeywordCondition(query, args)
         args += limit.toString()
         args += offset.toString()
-        return songs(
-            "$SONG_SELECT INNER JOIN song_singer_relations ssr ON s.id=ssr.song_id " +
+        return deferredSongs(
+            "$SONG_INNER_SELECT INNER JOIN song_singer_relations ssr ON s.id=ssr.song_id " +
                 "WHERE ssr.singer_id=? AND s.deleted_at IS NULL AND $condition " +
                 "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
             args.toTypedArray(),
+            signal,
         )
     }
 
-    fun countSearchSongsBySinger(singerId: String, keyword: String?): Int {
+    @JvmOverloads
+    fun countSearchSongsBySinger(
+        singerId: String,
+        keyword: String?,
+        signal: CancellationSignal? = null,
+    ): Int {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return countSongsBySinger(singerId)
+        if (query.isEmpty()) return countSongsBySinger(singerId, signal)
         val args = mutableListOf(singerId)
         val condition = songKeywordCondition(query, args)
         return count(
             "SELECT COUNT(*) FROM songs s INNER JOIN song_singer_relations ssr ON s.id=ssr.song_id " +
                 "WHERE ssr.singer_id=? AND s.deleted_at IS NULL AND $condition",
             args.toTypedArray(),
+            signal,
         )
     }
 
     fun songsBySingerName(singerName: String, offset: Int, limit: Int): MutableList<Song> {
         val pattern = "%$singerName%"
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL " +
-                "AND s.id IN (SELECT ssr.song_id FROM song_singer_relations ssr " +
-                "INNER JOIN singers sg ON ssr.singer_id=sg.id WHERE sg.name LIKE ?) " +
+        return deferredSongs(
+            "$SONG_INNER_SELECT WHERE s.deleted_at IS NULL " +
+                "AND s.id IN (SELECT ssr.song_id FROM singers sg " +
+                "INNER JOIN song_singer_relations ssr ON ssr.singer_id=sg.id " +
+                "WHERE sg.deleted_at IS NULL AND sg.name LIKE ?) " +
                 "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
             arrayOf(pattern, limit.toString(), offset.toString()),
         )
@@ -400,9 +576,10 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
     fun countSongsBySingerName(singerName: String): Int {
         val pattern = "%$singerName%"
         return count(
-            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL " +
-                "AND s.id IN (SELECT ssr.song_id FROM song_singer_relations ssr " +
-                "INNER JOIN singers sg ON ssr.singer_id=sg.id WHERE sg.name LIKE ?)",
+            "SELECT COUNT(*) FROM (SELECT DISTINCT ssr.song_id FROM singers sg " +
+                "INNER JOIN song_singer_relations ssr ON ssr.singer_id=sg.id " +
+                "INNER JOIN songs s ON s.id=ssr.song_id " +
+                "WHERE sg.deleted_at IS NULL AND s.deleted_at IS NULL AND sg.name LIKE ?)",
             arrayOf(pattern),
         )
     }
@@ -415,26 +592,42 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         arrayOf(cursor.getString(0), cursor.getString(1), cursor.getInt(2).toString(), cursor.getLong(3).toString())
     }
 
-    fun rankPlaylists(): MutableList<Array<String?>> = rows(
-        "SELECT id, name, rank_type, song_count FROM playlists " +
-            "WHERE deleted_at IS NULL AND type=2 " +
-            "ORDER BY CASE WHEN rank_type IS NULL THEN 1 ELSE 0 END, rank_type ASC, rec_score DESC",
-    ) { cursor ->
-        arrayOf(cursor.getString(0), cursor.getString(1), cursor.getInt(2).toString(), cursor.getInt(3).toString())
+    fun rankPlaylists(): MutableList<Array<String?>> {
+        cachedRankPlaylists?.let { return it.map { row -> row.copyOf() }.toMutableList() }
+        val result = rows(
+            "SELECT id, name, rank_type, song_count FROM playlists " +
+                "WHERE deleted_at IS NULL AND type=2 " +
+                "ORDER BY CASE WHEN rank_type IS NULL THEN 1 ELSE 0 END, rank_type ASC, rec_score DESC",
+        ) { cursor ->
+            arrayOf(cursor.getString(0), cursor.getString(1), cursor.getInt(2).toString(), cursor.getInt(3).toString())
+        }
+        if (result.isNotEmpty()) cachedRankPlaylists = result.map { it.copyOf() }
+        return result
     }
 
-    fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
-        songsInPlaylist(playlistId, offset, limit)
+    @JvmOverloads
+    fun rankSongs(playlistId: String, offset: Int, limit: Int, signal: CancellationSignal? = null): MutableList<Song> =
+        songsInPlaylist(playlistId, offset, limit, signal)
 
-    fun rankSongCount(playlistId: String): Int = count(
+    @JvmOverloads
+    fun rankSongCount(playlistId: String, signal: CancellationSignal? = null): Int = count(
         "SELECT COUNT(*) FROM playlist_songs ps INNER JOIN songs s ON s.id=ps.song_id " +
             "WHERE ps.playlist_id=? AND s.deleted_at IS NULL",
         arrayOf(playlistId),
+        signal,
     )
 
-    fun playlistSongCount(playlistId: String): Int = rankSongCount(playlistId)
+    @JvmOverloads
+    fun playlistSongCount(playlistId: String, signal: CancellationSignal? = null): Int =
+        rankSongCount(playlistId, signal)
 
-    fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+    @JvmOverloads
+    fun categoryPlaylists(
+        keyword: String?,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Array<String?>> {
         val query = keyword?.trim().orEmpty()
         val args = mutableListOf<String>()
         val searchCondition = if (query.isEmpty()) {
@@ -450,12 +643,14 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
                 "ORDER BY CASE WHEN rec_score IS NULL THEN 1 ELSE 0 END, rec_score DESC, hot_score DESC " +
                 "LIMIT ? OFFSET ?",
             args.toTypedArray(),
+            signal,
         ) { cursor ->
             arrayOf(cursor.getString(0), cursor.getString(1), cursor.getInt(2).toString(), cursor.getString(3))
         }
     }
 
-    fun categoryPlaylistCount(keyword: String?): Int {
+    @JvmOverloads
+    fun categoryPlaylistCount(keyword: String?, signal: CancellationSignal? = null): Int {
         val query = keyword?.trim().orEmpty()
         val args = mutableListOf<String>()
         val searchCondition = if (query.isEmpty()) {
@@ -466,6 +661,7 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         return count(
             "SELECT COUNT(*) FROM playlists WHERE deleted_at IS NULL AND type=1$searchCondition",
             args.toTypedArray(),
+            signal,
         )
     }
 
@@ -505,42 +701,58 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
 
     fun tagGroupPlaylistCount(groupName: String?): Int = tagGroupPlaylistNames(groupName).size
 
-    fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> = songs(
-        "$SONG_SELECT INNER JOIN playlist_songs ps ON s.id=ps.song_id " +
+    @JvmOverloads
+    fun songsInPlaylist(
+        playlistId: String,
+        offset: Int,
+        limit: Int,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> = deferredSongs(
+        "$SONG_INNER_SELECT INNER JOIN playlist_songs ps ON s.id=ps.song_id " +
             "WHERE ps.playlist_id=? AND s.deleted_at IS NULL " +
             "ORDER BY ps.sort_no ASC LIMIT ? OFFSET ?",
         arrayOf(playlistId, limit.toString(), offset.toString()),
+        signal,
     )
 
+    @JvmOverloads
     fun searchSongsInPlaylist(
         playlistId: String,
         keyword: String?,
         offset: Int,
         limit: Int,
+        signal: CancellationSignal? = null,
     ): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return songsInPlaylist(playlistId, offset, limit)
+        if (query.isEmpty()) return songsInPlaylist(playlistId, offset, limit, signal)
         val args = mutableListOf(playlistId)
         val condition = songKeywordCondition(query, args)
         args += limit.toString()
         args += offset.toString()
-        return songs(
-            "$SONG_SELECT INNER JOIN playlist_songs ps ON s.id=ps.song_id " +
+        return deferredSongs(
+            "$SONG_INNER_SELECT INNER JOIN playlist_songs ps ON s.id=ps.song_id " +
                 "WHERE ps.playlist_id=? AND s.deleted_at IS NULL AND $condition " +
                 "ORDER BY ps.sort_no ASC LIMIT ? OFFSET ?",
             args.toTypedArray(),
+            signal,
         )
     }
 
-    fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int {
+    @JvmOverloads
+    fun countSearchSongsInPlaylist(
+        playlistId: String,
+        keyword: String?,
+        signal: CancellationSignal? = null,
+    ): Int {
         val query = keyword?.trim().orEmpty()
-        if (query.isEmpty()) return playlistSongCount(playlistId)
+        if (query.isEmpty()) return playlistSongCount(playlistId, signal)
         val args = mutableListOf(playlistId)
         val condition = songKeywordCondition(query, args)
         return count(
             "SELECT COUNT(*) FROM songs s INNER JOIN playlist_songs ps ON s.id=ps.song_id " +
                 "WHERE ps.playlist_id=? AND s.deleted_at IS NULL AND $condition",
             args.toTypedArray(),
+            signal,
         )
     }
 
@@ -550,6 +762,27 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "$SONG_SELECT WHERE s.id=? AND s.deleted_at IS NULL LIMIT 1",
             arrayOf(songId),
         ).firstOrNull()
+    }
+
+    /** 批量按 id 查询歌曲（消除收藏页 N+1 查询），结果按输入顺序排列。 */
+    fun songsByIds(songIds: Collection<String>): MutableList<Song> {
+        if (songIds.isEmpty()) return mutableListOf()
+        val ordered = songIds.filter { it.isNotEmpty() }.distinct()
+        if (ordered.isEmpty()) return mutableListOf()
+        val byId = HashMap<String, Song>(ordered.size)
+        ordered.chunked(400).forEach { chunk ->
+            val placeholders = List(chunk.size) { "?" }.joinToString(",")
+            songs(
+                "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN ($placeholders)",
+                chunk.toTypedArray(),
+            ).forEach { song ->
+                val id = song.id ?: song.dbId
+                if (!id.isNullOrEmpty()) byId[id] = song
+            }
+        }
+        val result = ArrayList<Song>(byId.size)
+        ordered.forEach { id -> byId[id]?.let(result::add) }
+        return result
     }
 
     fun songsByFilenames(filenames: Collection<String>): MutableList<Song> {
@@ -571,7 +804,18 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "AND s.path IS NOT NULL AND TRIM(s.path) != ''",
     )
 
-    private fun songs(sql: String, args: Array<String>? = null): MutableList<Song> = rows(sql, args, ::songFromCursor)
+    /** 将带 LIMIT/OFFSET 的内层查询包在外层，仅对最终命中的页面记录执行 singer_names 关联子查询。 */
+    private fun deferredSongs(
+        innerSql: String,
+        args: Array<String>? = null,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> = songs("$SONG_OUTER_PREFIX($innerSql) s", args, signal)
+
+    private fun songs(
+        sql: String,
+        args: Array<String>? = null,
+        signal: CancellationSignal? = null,
+    ): MutableList<Song> = rows(sql, args, signal, ::songFromCursor)
 
     private fun songFromCursor(cursor: Cursor): Song = Song().apply {
         dbId = cursor.getString(0)
@@ -601,25 +845,44 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         path = resolveSongFilePath(this)
     }
 
-    private fun count(sql: String, args: Array<String>? = null): Int {
-        val db = database?.takeIf { isAvailable() } ?: return 0
-        return runCatching {
-            db.rawQuery(sql, args).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
-        }.getOrDefault(0)
+    private fun count(
+        sql: String,
+        args: Array<String>? = null,
+        signal: CancellationSignal? = null,
+    ): Int = dbLock.read {
+        val db = database?.takeIf { isAvailable() } ?: return@read 0
+        try {
+            db.rawQuery(sql, args, signal).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+        } catch (_: OperationCanceledException) {
+            0
+        } catch (t: Throwable) {
+            Log.e(TAG, "曲库计数查询失败", t)
+            0
+        }
     }
 
     private fun stringRows(sql: String): MutableList<String> =
         rows(sql) { it.getString(0) }.filterNotNull().filter(String::isNotEmpty).toMutableList()
 
-    private fun <T> rows(sql: String, args: Array<String>? = null, mapper: (Cursor) -> T): MutableList<T> {
-        val db = database?.takeIf { isAvailable() } ?: return mutableListOf()
-        return runCatching {
-            db.rawQuery(sql, args).use { cursor ->
-                buildList {
-                    while (cursor.moveToNext()) add(mapper(cursor))
-                }.toMutableList()
+    private fun <T> rows(
+        sql: String,
+        args: Array<String>? = null,
+        signal: CancellationSignal? = null,
+        mapper: (Cursor) -> T,
+    ): MutableList<T> = dbLock.read {
+        val db = database?.takeIf { isAvailable() } ?: return@read mutableListOf()
+        try {
+            db.rawQuery(sql, args, signal).use { cursor ->
+                val out = ArrayList<T>(cursor.count.coerceIn(0, 64))
+                while (cursor.moveToNext()) out.add(mapper(cursor))
+                out
             }
-        }.onFailure { Log.e(TAG, "曲库查询失败", it) }.getOrDefault(mutableListOf())
+        } catch (_: OperationCanceledException) {
+            mutableListOf()
+        } catch (t: Throwable) {
+            Log.e(TAG, "曲库查询失败", t)
+            mutableListOf()
+        }
     }
 
     private fun appendSingerFilters(sql: StringBuilder, args: MutableList<String>, area: String?, type: String?) {
@@ -652,19 +915,25 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
     ): String {
         val latinQuery = query.all { it.code < 128 }
         return if (latinQuery) {
-            // 拼音/英文:仅用前缀 GLOB 命中索引列(name_cap 首字母 / name_full 全拼)。
-            // 之前对 name/name_trim 也做 GLOB 会退化成 67 万行全表扫描,导致检索极慢。
-            val pattern = query.uppercase(Locale.ROOT).replace("[", "[[]") + "*"
+            // 拼音/英文:仅用前缀 GLOB 命中索引列(name_cap 首字母 / name_full 全拼)，并转义 GLOB 通配符。
+            val pattern = escapeGlobLiteral(query.uppercase(Locale.ROOT)) + "*"
             val indexed = columns.filter { it == "name_cap" || it == "name_full" }.ifEmpty { columns }
             repeat(indexed.size) { args += pattern }
             indexed.joinToString(prefix = "(", postfix = ")", separator = " OR ") {
                 "$tableAlias$it GLOB ?"
             }
         } else {
-            // 中文:LIKE '%..%' 本就走全表扫描,这里只在中文列(name_trim / name)上匹配,
-            // 去掉拼音列可显著减少每行的比较次数。
+            // 中文:LIKE '%..%' 走索引顺序扫描；当查询不含空格/标点且表有 name_trim 列时，
+            // 仅扫描 name_trim 可减少一半逐行字符串匹配开销。
             val pattern = "%$query%"
-            val textColumns = columns.filter { it == "name_trim" || it == "name" }.ifEmpty { columns }
+            val hasTrim = "name_trim" in columns
+            val simpleQuery = query.none { ch ->
+                ch.isWhitespace() || ch in "()（）[]【】-—_.,，。!！?？:：'\"·&/"
+            }
+            val textColumns = when {
+                hasTrim && simpleQuery -> listOf("name_trim")
+                else -> columns.filter { it == "name_trim" || it == "name" }.ifEmpty { columns }
+            }
             repeat(textColumns.size) { args += pattern }
             textColumns.joinToString(prefix = "(", postfix = ")", separator = " OR ") {
                 "$tableAlias$it LIKE ?"
@@ -672,7 +941,7 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }
     }
 
-    private fun readCdnPath(): String {
+    private fun readCdnPathLocked(): String {
         val db = database ?: return DEFAULT_CDN_PATH
         return runCatching {
             db.rawQuery(
@@ -709,6 +978,19 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         const val CLOUD_SONG_DIR = "cloud-song"
         const val LOCAL_SONG_DIR = "local"
 
+        private const val SONG_INNER_SELECT =
+            "SELECT s.id, s.name, s.name_cap, s.name_full, s.lang, s.filename, " +
+                "s.path, s.accomp, s.hot_score, s.local_hot_score, s.lyrics, " +
+                "s.original, s.o_mode_channels_str, s.rec_score FROM songs s "
+
+        private const val SONG_OUTER_PREFIX =
+            "SELECT s.id, s.name, s.name_cap, s.name_full, s.lang, s.filename, " +
+                "s.path, s.accomp, s.hot_score, s.local_hot_score, s.lyrics, " +
+                "s.original, s.accomp as accomp_path, '' as p_origin, '' as p_accomp, " +
+                "(SELECT group_concat(sg.name,'、') FROM song_singer_relations ssr " +
+                "INNER JOIN singers sg ON sg.id=ssr.singer_id WHERE ssr.song_id=s.id) AS singer_names, " +
+                "s.o_mode_channels_str, s.rec_score FROM "
+
         private const val SONG_SELECT =
             "SELECT s.id, s.name, s.name_cap, s.name_full, s.lang, s.filename, " +
                 "s.path, s.accomp, s.hot_score, s.local_hot_score, s.lyrics, " +
@@ -719,6 +1001,17 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         // Matches the source database's rec/local-hot/hot composite indexes. DESC already puts NULL last.
         private const val RECOMMEND_ORDER =
             "ORDER BY s.rec_score DESC, s.local_hot_score DESC, s.hot_score DESC"
+
+        internal fun escapeGlobLiteral(input: String): String = buildString(input.length + 4) {
+            for (ch in input) {
+                when (ch) {
+                    '*' -> append("[*]")
+                    '?' -> append("[?]")
+                    '[' -> append("[[]")
+                    else -> append(ch)
+                }
+            }
+        }
 
         @JvmStatic
         fun resolveSongFilePath(song: Song?): String {

@@ -60,6 +60,11 @@ object MiliLog {
     private val publicIpFetching = AtomicBoolean(false)
     private val queue = LinkedBlockingQueue<String>(MAX_QUEUE)
     private var senderThread: Thread? = null
+    private val newlineRegex = Regex("[\\r\\n]+")
+    private val dateFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)
+    }
 
     @Volatile private var serverName: String = "android"
 
@@ -117,13 +122,9 @@ object MiliLog {
     }
 
     private fun buildBody(level: String, msg: String): String? {
-        val text = msg.replace(Regex("[\\r\\n]+"), " ").trim()
+        val text = msg.replace(newlineRegex, " ").trim()
         if (text.isEmpty()) return null
-        val truncated = if (text.toByteArray(Charsets.UTF_8).size > MAX_TEXT_LEN) {
-            text.take(MAX_TEXT_LEN)
-        } else {
-            text
-        }
+        val truncated = if (text.length > MAX_TEXT_LEN) text.take(MAX_TEXT_LEN) else text
         return runCatching {
             JSONObject().apply {
                 put("system", SYSTEM)
@@ -141,7 +142,7 @@ object MiliLog {
 
     /** GlogCenter 检索要求的时间格式：yyyy-MM-dd HH:mm:ss.SSS */
     private fun timestamp(): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT).format(Date())
+        (dateFormat.get() ?: SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)).format(Date())
 
     private fun sanitize(value: String): String =
         value.map { if (it.isLetterOrDigit() || it == '-' || it == '_' || it == ' ') it else ' ' }
@@ -157,8 +158,12 @@ object MiliLog {
      * （`enqueue` 可能来自主线程）。
      */
     private fun ensureServerIp(force: Boolean = false) {
-        val age = System.currentTimeMillis() - serverIpAt
-        val fresh = serverIp.isNotEmpty() && !force && age < PUBLIC_IP_TTL_MS
+        val now = System.currentTimeMillis()
+        val lastAt = serverIpAt
+        val age = now - lastAt
+        // 上次失败时会把 serverIpAt 设为 now - TTL + RETRY_MS，因此 age < TTL 同样覆盖失败退避窗口，
+        // 避免 ipinfo.io 不可达时每条日志都新建线程。
+        val fresh = !force && lastAt > 0L && age < PUBLIC_IP_TTL_MS
         if (fresh) return
         if (!publicIpFetching.compareAndSet(false, true)) return
         Thread({
@@ -244,11 +249,19 @@ object MiliLog {
             }
             if (sent) {
                 consecutiveFailures = 0
-                // 顺手把已积压的日志发完。
-                var next: String? = queue.poll()
-                while (next != null) {
-                    post(next)
-                    next = queue.poll()
+                // 顺手把已积压的日志发完；遇连续失败立即停止排空避免断网时丢光队列。
+                while (running.get()) {
+                    val next = queue.poll() ?: break
+                    if (!post(next)) {
+                        consecutiveFailures++
+                        if (consecutiveFailures >= 3) {
+                            consecutiveFailures = 0
+                            sleepQuietly(FAILURE_BACKOFF_MS)
+                            break
+                        }
+                    } else {
+                        consecutiveFailures = 0
+                    }
                 }
             } else {
                 consecutiveFailures++
@@ -296,6 +309,7 @@ object MiliLog {
     /** 停止发送（退出时调用）。 */
     fun shutdown() {
         running.set(false)
+        started.set(false)
         senderThread?.interrupt()
         senderThread = null
     }

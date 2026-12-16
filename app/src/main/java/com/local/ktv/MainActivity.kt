@@ -142,6 +142,66 @@ class MainActivity : AppCompatActivity() {
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
 
+    /** 前台搜歌/翻页专用 2 线程执行器，与下载/曲库同步/磁盘扫描彻底隔离，避免搜歌排队。 */
+    private val searchDbExecutor: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
+        Thread(runnable, "ktv-search-db").apply { isDaemon = true }
+    }
+    /** 当前前台搜歌/列表查询的 SQLite 取消信号：连续打字或切页时立刻中止在飞旧查询。 */
+    private val activeSearchSignal = java.util.concurrent.atomic.AtomicReference<android.os.CancellationSignal?>()
+    private fun nextSearchSignal(): android.os.CancellationSignal {
+        val next = android.os.CancellationSignal()
+        activeSearchSignal.getAndSet(next)?.cancel()
+        return next
+    }
+    private fun cancelActiveSearchSignal() {
+        activeSearchSignal.getAndSet(null)?.cancel()
+    }
+
+    /** 已确认存在且大小合规的本地曲目路径集合（O(1) 内存查询，消除列表滚动时的主线程文件 stat）。 */
+    private val knownLocalPaths: MutableSet<String> =
+        Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+    @Volatile private var knownLocalPathsReady = false
+    @Volatile private var cachedLocalCatalog: List<Song>? = null
+
+    private fun markLocalSongAvailable(song: Song?, file: File?) {
+        if (file != null) knownLocalPaths.add(file.absolutePath)
+        song?.path?.takeIf { it.isNotEmpty() }?.let { knownLocalPaths.add(it) }
+        cachedLocalCatalog = null
+    }
+
+    private fun unmarkLocalSong(song: Song?, vararg files: File?) {
+        files.forEach { f -> if (f != null) knownLocalPaths.remove(f.absolutePath) }
+        song?.path?.takeIf { it.isNotEmpty() }?.let { knownLocalPaths.remove(it) }
+        cachedLocalCatalog = null
+    }
+
+    private fun snapshotOrderQueue(): List<Song> {
+        val q = orderQueue ?: return emptyList()
+        return synchronized(q) { q.toList() }
+    }
+
+    private var lastHomeBottomCardsTargetHeight = 0
+    private var homePlayerAspectColumn: View? = null
+    private var homePlayerAspectListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var lastNowPlayingKey: String = ""
+
+    private val qrBitmapCache = object : LinkedHashMap<String, Bitmap>(6, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 6
+    }
+
+    private val quickSearchCache = object : LinkedHashMap<String, Triple<List<Song>, List<Array<String?>>, Int>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Triple<List<Song>, List<Array<String?>>, Int>>?): Boolean = size > 24
+    }
+    private val singerPageCache = object : LinkedHashMap<String, Pair<List<Array<String?>>, Int>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<List<Array<String?>>, Int>>?): Boolean = size > 24
+    }
+    private val categoryPageCache = object : LinkedHashMap<String, Pair<List<Array<String?>>, Int>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<List<Array<String?>>, Int>>?): Boolean = size > 24
+    }
+    private val remoteHotCache = object : LinkedHashMap<String, Pair<String, Long>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean = size > 8
+    }
+
     /**
      * 「切歌 → 公放」专用单线程执行器。
      *
@@ -197,20 +257,21 @@ class MainActivity : AppCompatActivity() {
     private var compactUi = false
     private val remoteNetworkMonitor = object : Runnable {
         override fun run() {
-            val ip = localIp().takeIf { LocalRemoteServer.isPrivateIpv4(it) }
-            // 无可用局域网 IP(离线/切换中): 不做重启与刷新, 避免每 5s 空转(网络恢复由
-            // KtvNetworkMonitor 的回调负责)。
-            if (ip.isNullOrEmpty()) {
-                main.postDelayed(this, 5000)
-                return
+            if (isFinishing || isDestroyed) return
+            // localIp() 会枚举网卡与地址表，移到后台线程避免每 5s 阻塞主线程。
+            io.execute {
+                val ip = localIp().takeIf { LocalRemoteServer.isPrivateIpv4(it) }
+                main.post {
+                    if (isFinishing || isDestroyed) return@post
+                    if (!ip.isNullOrEmpty() && ip != remoteServer.address()) {
+                        remoteServer.stop()
+                        startRemoteServer()
+                        // 换网/换 IP 后出口 IP 可能变化, 歌曲源会话必须重建(见 refreshNetworkState)。
+                        refreshNetworkState("ip-change:$ip", notify = false)
+                    }
+                    main.postDelayed(this@MainActivity.remoteNetworkMonitor, 5000)
+                }
             }
-            if (ip != remoteServer.address()) {
-                remoteServer.stop()
-                startRemoteServer()
-                // 换网/换 IP 后出口 IP 可能变化, 歌曲源会话必须重建(见 refreshNetworkState)。
-                refreshNetworkState("ip-change:$ip", notify = false)
-            }
-            main.postDelayed(this, 5000)
         }
     }
 
@@ -228,19 +289,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 健康快照：版本 / 在线 / 可用空间 / 曲库文件 / 歌曲缓存 —— 单行，便于按 HEALTH 检索。 */
+    /** 健康快照：版本 / 在线 / 可用空间 / 曲库文件 / 歌曲缓存 —— 放到后台线程避免主线程磁盘 syscall。 */
     private fun logHealthSnapshot() {
-        runCatching {
-            val db = AppPaths.databaseFile
-            val freeGb = AppPaths.databaseDir.usableSpace / 1024.0 / 1024.0 / 1024.0
-            MiliLog.notice(
-                "HEALTH ver=${BuildConfig.VERSION_NAME} online=${KtvNetworkMonitor.online}" +
-                    " free=${String.format(Locale.ROOT, "%.2f", freeGb)}GB" +
-                    " dbExist=${db.exists()} dbMB=${db.length() / 1024 / 1024}" +
-                    " cache=${SongCacheGuard.cachedCount()}首/${SongCacheGuard.cachedBytes() / 1024 / 1024}MB" +
-                    " reserve=${String.format(Locale.ROOT, "%.1f", reserveStorageGb)}GB" +
-                    " root=${AppPaths.root.absolutePath}",
-            )
+        val reserve = reserveStorageGb
+        io.execute {
+            runCatching {
+                val db = AppPaths.databaseFile
+                val freeGb = AppPaths.databaseDir.usableSpace / 1024.0 / 1024.0 / 1024.0
+                MiliLog.notice(
+                    "HEALTH ver=${BuildConfig.VERSION_NAME} online=${KtvNetworkMonitor.online}" +
+                        " free=${String.format(Locale.ROOT, "%.2f", freeGb)}GB" +
+                        " dbExist=${db.exists()} dbMB=${db.length() / 1024 / 1024}" +
+                        " cache=${SongCacheGuard.cachedCount()}首/${SongCacheGuard.cachedBytes() / 1024 / 1024}MB" +
+                        " reserve=${String.format(Locale.ROOT, "%.1f", reserve)}GB" +
+                        " root=${AppPaths.root.absolutePath}",
+                )
+            }
         }
     }
     private val visibleSongs: MutableList<Song> = ArrayList<Song>()
@@ -291,12 +355,16 @@ class MainActivity : AppCompatActivity() {
     private val lyricLines: MutableList<LyricLine?> = ArrayList<LyricLine?>()
     private val lyricTicker: Runnable = object : Runnable {
         override fun run() {
-            updateFullScreenProgress()
-            updateLyricView()
+            val playing = player?.isPlaying == true
+            if (playing || isFullScreen) {
+                updateFullScreenProgress()
+                updateLyricView()
+            }
             // 播放会话会随歌曲变化，均衡器需要周期性对齐到当前实际播放的会话。
-            syncEqualizerSessions()
-            // 播放界面左上角的「当前播放 / 下一首」实时刷新: 无论队列是本地点歌、
-            // 手机扫码点歌还是自动切歌而变化, 500ms 内必然同步到界面。
+            if (playing || KtvEqualizer.enabled || KtvEqualizer.attachedSessionCount() > 0) {
+                syncEqualizerSessions()
+            }
+            // 播放界面左上角的「当前播放 / 下一首」实时刷新: 内部按 key 去重，未变时零对象分配。
             refreshNowPlayingLabels()
             main.postDelayed(this, 500)
         }
@@ -416,9 +484,12 @@ class MainActivity : AppCompatActivity() {
     )
     private val homeBannerRunnable = object : Runnable {
         override fun run() {
-            homeBannerIndex = (homeBannerIndex + 1) % homeBanners.size
-            homePosterView?.setBackgroundResource(homeBanners[homeBannerIndex])
-            textPosterPage?.text = "${homeBannerIndex + 1}/${homeBanners.size}"
+            // 仅首页可见且未全屏时才切图，避免在子页面/全屏播放时每 5s 白白解码背景图。
+            if (!isFullScreen && homeLayout?.visibility == View.VISIBLE) {
+                homeBannerIndex = (homeBannerIndex + 1) % homeBanners.size
+                homePosterView?.setBackgroundResource(homeBanners[homeBannerIndex])
+                textPosterPage?.text = "${homeBannerIndex + 1}/${homeBanners.size}"
+            }
             main.postDelayed(this, 5000L)
         }
     }
@@ -741,7 +812,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             val count = if (ok) library.muse.songCount() else 0
-            if (ok) warmRemoteBrowseCache(count)
+            if (ok) {
+                library.muse.warmUp()
+                warmRemoteBrowseCache(count)
+            }
             main.post {
                 databaseBootstrapRunning = false
                 if (ok) {
@@ -811,11 +885,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelActiveSearchSignal()
+        searchDbExecutor.shutdownNow()
+        randomPlayExecutor.shutdownNow()
         io.shutdownNow()
-        main.removeCallbacks(lyricTicker)
-        main.removeCallbacks(homeBannerRunnable)
-        main.removeCallbacks(autoFullscreenRunnable)
-        main.removeCallbacks(remoteNetworkMonitor)
+        main.removeCallbacksAndMessages(null)
+        Eac19WindowGuard.onBlocked = null
+        SongCacheGuard.protectedProvider = { emptySet() }
+        SongCacheGuard.evictedListener = null
+        homePlayerAspectListener?.let { listener ->
+            runCatching {
+                val observer = homePlayerAspectColumn?.viewTreeObserver
+                if (observer?.isAlive == true) {
+                    observer.removeOnGlobalLayoutListener(listener)
+                }
+            }
+        }
+        homePlayerAspectListener = null
+        homePlayerAspectColumn = null
         KtvNetworkMonitor.stop()
         stopRecording(false)
         unregisterMicInputWatcher()
@@ -842,6 +929,7 @@ class MainActivity : AppCompatActivity() {
         AppUpdateManager.check(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE) { result ->
             main.post {
                 updateCheckStarted = false
+                if (isFinishing || isDestroyed) return@post
                 result.onSuccess { release ->
                     if (release == null) {
                         if (manual) toast("当前已是最新版本 ${BuildConfig.VERSION_NAME}")
@@ -857,6 +945,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAppUpdateDialog(release: AppUpdateManager.Release) {
+        if (isFinishing || isDestroyed) return
         val notes = release.notes.trim().ifBlank { "发现新版本，建议立即更新。" }
         AlertDialog.Builder(this)
             .setTitle("发现新版本 ${release.version}")
@@ -867,6 +956,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadAppUpdate(release: AppUpdateManager.Release) {
+        if (isFinishing || isDestroyed) return
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(18), dp(24), dp(12))
@@ -883,12 +973,14 @@ class MainActivity : AppCompatActivity() {
         dialog.showForTv()
         AppUpdateManager.download(this, release, { progress ->
             main.post {
+                if (isFinishing || isDestroyed) return@post
                 bar.progress = progress
                 value.text = "正在下载 ${release.apkName}… $progress%"
             }
         }) { result ->
             main.post {
-                dialog.dismiss()
+                if (isFinishing || isDestroyed) return@post
+                runCatching { if (dialog.isShowing) dialog.dismiss() }
                 result.onSuccess { apk ->
                     AlertDialog.Builder(this)
                         .setTitle("下载完成")
@@ -1034,38 +1126,44 @@ class MainActivity : AppCompatActivity() {
     private fun installHomePlayerAspectGuard() {
         val host = findViewById<FrameLayout?>(R.id.home_player_container) ?: return
         val column = host.parent as? View ?: return
-        column.viewTreeObserver.addOnGlobalLayoutListener(
-            object : ViewTreeObserver.OnGlobalLayoutListener {
-                override fun onGlobalLayout() {
-                    runCatching { applyHomePlayerAspect() }
-                        .onFailure { Log.w(TAG, "home player aspect failed", it) }
-                    runCatching { applyHomeBottomCardsScale() }
-                        .onFailure { Log.w(TAG, "home bottom cards scale failed", it) }
-                }
-            },
-        )
+        val listener = object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                runCatching { applyHomePlayerAspect() }
+                    .onFailure { Log.w(TAG, "home player aspect failed", it) }
+                runCatching { applyHomeBottomCardsScale() }
+                    .onFailure { Log.w(TAG, "home bottom cards scale failed", it) }
+            }
+        }
+        homePlayerAspectColumn = column
+        homePlayerAspectListener = listener
+        column.viewTreeObserver.addOnGlobalLayoutListener(listener)
     }
 
     /**
      * 首页底部三卡(常唱/收藏/分类)与右列卡片同高自适应：
      * 行高直接取右列卡片(home_card_rank)的实际渲染高度，配图占满卡高、
-     * 字号按卡高等比缩放 —— 无论分辨率/密度如何，左右两侧视觉一致。
+     * 字号按卡高等比缩放 —— 仅在高度真正变化时更新，避免 OnGlobalLayoutListener 无限重排。
      */
     private fun applyHomeBottomCardsScale() {
         val row = findViewById<LinearLayout?>(R.id.home_bottom_cards_row) ?: return
         val ref = findViewById<View?>(R.id.home_card_rank) ?: return
         if (row.visibility != View.VISIBLE || ref.height <= 0 || row.height <= 0) return
         val target = ref.height
+        if (lastHomeBottomCardsTargetHeight > 0 && kotlin.math.abs(lastHomeBottomCardsTargetHeight - target) <= dp(1)) {
+            return
+        }
+        lastHomeBottomCardsTargetHeight = target
         if (target > 0 && kotlin.math.abs(row.layoutParams.height - target) > dp(2)) {
             row.layoutParams = row.layoutParams.apply { height = target }
         }
         val artSize = (target - dp(16)).coerceAtLeast(dp(26))
         val labelSp = target / resources.displayMetrics.density * 0.24f
-        mapOf(
+        val cards = arrayOf(
             R.id.home_card_regular to R.drawable.home_art_regular,
             R.id.home_card_favorite to R.drawable.home_art_favorite,
             R.id.home_card_category to R.drawable.home_art_category,
-        ).forEach { (viewId, artRes) ->
+        )
+        for ((viewId, artRes) in cards) {
             findViewById<TextView?>(viewId)?.apply {
                 val art = AppCompatResources.getDrawable(context, artRes)?.mutate() ?: return@apply
                 art.setBounds(0, 0, artSize, artSize)
@@ -2146,7 +2244,9 @@ class MainActivity : AppCompatActivity() {
                     arrayOf<String>(
                         "普通演唱", "练唱模式", "评分演唱", "静音练唱"
                     ),
-                    arrayOf<String?>(null, null, "评分演唱", "静音练唱"),
+                    arrayOf<String?>(
+                        "普通演唱", "练唱模式", "评分演唱", "静音练唱"
+                    ),
                     singMode,
                     OnValueClickListener { v: View?, `val`: Any? ->
                         setSingMode((`val` as kotlin.String?)!!)
@@ -2751,9 +2851,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val prev = orderQueue.get(index - 1)
-        // 将当前歌曲放回队首
-        orderQueue.removeAt(index)
-        orderQueue.add(index, prev)
+        saveState()
         play(prev)
     }
 
@@ -3551,7 +3649,7 @@ class MainActivity : AppCompatActivity() {
         startRemoteServer()
         updateMobileQrOverlay()
         updateFullScreenQrOverlay()
-        main.postDelayed({ showMobileRemoteDialog() }, 180)
+        main.postDelayed({ if (!isFinishing && !isDestroyed) showMobileRemoteDialog() }, 180)
     }
 
     private fun updateMobileQrOverlay() {
@@ -3819,7 +3917,7 @@ class MainActivity : AppCompatActivity() {
                         originalVocal = "original" == mode || "原唱" == mode
                         applyPlaybackMode()
                         saveState()
-                        status!!.setText(if (originalVocal) "远程切换原唱" else "远程切换伴唱")
+                        status?.setText(if (originalVocal) "远程切换原唱" else "远程切换伴唱")
                     })
                 } else if ("singmode" == a) {
                     val mode = params.get("mode")
@@ -3838,7 +3936,7 @@ class MainActivity : AppCompatActivity() {
                     main.post(Runnable {
                         lightMode = mode
                         saveState()
-                        status!!.setText("远程灯光：" + mode)
+                        status?.setText("远程灯光：" + mode)
                     })
                 } else if ("marquee" == a) {
                     val text = params.get("text")
@@ -3847,7 +3945,7 @@ class MainActivity : AppCompatActivity() {
                             text.trim { it <= ' ' }
                         marqueeEnabled = true
                         saveState()
-                        status!!.setText("远程跑马灯：" + marqueeText)
+                        status?.setText("远程跑马灯：" + marqueeText)
                     })
                 } else if ("broadcast" == a) {
                     val text = params.get("text")
@@ -3863,7 +3961,7 @@ class MainActivity : AppCompatActivity() {
                         orderQueue!!.clear()
                         saveState()
                         renderQueue()
-                        status!!.setText("远程清空已点")
+                        status?.setText("远程清空已点")
                     })
                 } else if ("remove_queue" == a) {
                     val index = params.get("index")
@@ -3874,7 +3972,7 @@ class MainActivity : AppCompatActivity() {
                                 val removed = orderQueue.removeAt(pos)
                                 saveState()
                                 renderQueue()
-                                status!!.setText("远程删除已点：" + removed.title)
+                                status?.setText("远程删除已点：" + removed.title)
                             }
                         })
                     } catch (e: Exception) {
@@ -3891,7 +3989,7 @@ class MainActivity : AppCompatActivity() {
                             main.post(Runnable {
                                 store.toggleFavorite(song)
                                 saveState()
-                                status!!.setText("远程收藏：" + song.title)
+                                status?.setText("远程收藏：" + song.title)
                             })
                             return "{\"ok\":true,\"message\":\"favorite toggled\"}"
                         }
@@ -4114,12 +4212,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun remoteStateJson(): JSONObject {
-        val now = currentSong ?: orderQueue?.firstOrNull()
-        val next = orderQueue?.firstOrNull { now == null || stableId(it) != stableId(now) }
+        val queue = snapshotOrderQueue()
+        val now = currentSong ?: queue.firstOrNull()
+        val next = queue.firstOrNull { now == null || stableId(it) != stableId(now) }
         return JSONObject().apply {
             put("current", now?.let { songJson(it) } ?: JSONObject.NULL)
             put("next", next?.let { songJson(it) } ?: JSONObject.NULL)
-            put("queueSize", orderQueue?.size ?: 0)
+            put("queueSize", queue.size)
             put("playing", player?.isPlaying == true)
             put("vocalMode", if (originalVocal) "original" else "accompany")
             put("musicVolume", musicVolume)
@@ -4201,16 +4300,18 @@ class MainActivity : AppCompatActivity() {
         val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
         val offset = (page - 1) * pageSize
-        // 命中缓存: 不再查 1GB 曲库(翻页/重复搜索基本瞬时)。
+        // 命中缓存(加锁保护 LinkedHashMap accessOrder 并发安全): 不再查 1GB 曲库。
         val cacheKey = "$type|$keyword|$page|$pageSize"
-        remoteSearchCache[cacheKey]?.let { (json, at) ->
-            if (System.currentTimeMillis() - at < SEARCH_CACHE_TTL_MS) {
-                runCatching { JSONObject(json) }.getOrNull()?.let { return it }
-            }
+        val cachedJson = synchronized(remoteSearchCache) {
+            remoteSearchCache[cacheKey]?.takeIf { System.currentTimeMillis() - it.second < SEARCH_CACHE_TTL_MS }?.first
+        }
+        if (cachedJson != null) {
+            runCatching { JSONObject(cachedJson) }.getOrNull()?.let { return it }
         }
         val songs = if (library.muse.isAvailable() && keyword.isNotBlank()) {
-            if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
+            val raw = if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
             else library.muse.searchSongs(keyword, offset, pageSize + 1)
+            raw.filter(::isVisibleSong)
         } else {
             library.allSongs().asSequence().filter { song ->
                 isVisibleSong(song) && keyword.isNotBlank() && if (type == "singer") {
@@ -4218,55 +4319,79 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     (song.title + " " + song.pinyin).contains(keyword, true)
                 }
-            }.drop(offset).take(pageSize + 1).toMutableList()
+            }.drop(offset).take(pageSize + 1).toList()
         }
         val hasMore = songs.size > pageSize
         val pageSongs = songs.take(pageSize)
         val array = JSONArray()
-        pageSongs.forEach { song ->
-            remoteSongCache[stableId(song)] = song
-            array.put(songJson(song))
+        synchronized(remoteSongCache) {
+            pageSongs.forEach { song ->
+                remoteSongCache[stableId(song)] = song
+                array.put(songJson(song))
+            }
+            while (remoteSongCache.size > 500) {
+                val firstKey = remoteSongCache.keys.firstOrNull() ?: break
+                remoteSongCache.remove(firstKey)
+            }
         }
-        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
         val payload = JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("type", type).put("hasMore", hasMore)
-        remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+        synchronized(remoteSearchCache) {
+            remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+        }
         return payload
     }
 
     private fun remoteHotJson(query: Map<String, String>): JSONObject {
         val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 10).coerceIn(1, 30)
+        val cacheKey = "hot|$page|$pageSize"
+        val cachedJson = synchronized(remoteHotCache) {
+            remoteHotCache[cacheKey]?.takeIf { System.currentTimeMillis() - it.second < SEARCH_CACHE_TTL_MS }?.first
+        }
+        if (cachedJson != null) {
+            runCatching { JSONObject(cachedJson) }.getOrNull()?.let { return it }
+        }
         val offset = (page - 1) * pageSize
         val songs = if (library.muse.isAvailable()) {
-            library.muse.hotSongs(offset, pageSize + 1)
+            library.muse.hotSongs(offset, pageSize + 1).filter(::isVisibleSong)
         } else {
             library.allSongs().asSequence().filter(::isVisibleSong)
-                .sortedByDescending { it.playCount }.drop(offset).take(pageSize + 1).toMutableList()
+                .sortedByDescending { it.playCount }.drop(offset).take(pageSize + 1).toList()
         }
         val hasMore = songs.size > pageSize
         val array = JSONArray()
-        songs.take(pageSize).forEach { song ->
-            remoteSongCache[stableId(song)] = song
-            array.put(songJson(song))
+        synchronized(remoteSongCache) {
+            songs.take(pageSize).forEach { song ->
+                remoteSongCache[stableId(song)] = song
+                array.put(songJson(song))
+            }
+            while (remoteSongCache.size > 500) {
+                val firstKey = remoteSongCache.keys.firstOrNull() ?: break
+                remoteSongCache.remove(firstKey)
+            }
         }
-        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
-        return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
+        val payload = JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasPrevious", page > 1).put("hasMore", hasMore)
+        synchronized(remoteHotCache) {
+            remoteHotCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+        }
+        return payload
     }
 
     private fun remoteQueueJson(): JSONObject {
         val array = JSONArray()
-        orderQueue?.toList()?.forEach { array.put(songJson(it)) }
+        snapshotOrderQueue().forEach { array.put(songJson(it)) }
         return JSONObject().put("queue", array)
     }
 
     private fun remoteOrder(json: JSONObject): LocalRemoteServer.ApiResponse {
         val id = json.optString("songId").trim()
         if (id.isEmpty()) return remoteError(400, "MISSING_SONG_ID", "缺少歌曲 ID")
-        val song = remoteSongCache[id] ?: library.allSongs().firstOrNull { stableId(it) == id }
+        val song = synchronized(remoteSongCache) { remoteSongCache[id] }
+            ?: library.allSongs().firstOrNull { stableId(it) == id }
             ?: return remoteError(404, "SONG_NOT_FOUND", "歌曲不存在或搜索结果已过期")
-        if (orderQueue?.any { stableId(it) == id } == true) {
+        if (snapshotOrderQueue().any { stableId(it) == id }) {
             return remoteError(409, "ALREADY_QUEUED", "歌曲已在已点列表中")
         }
         main.post {
@@ -4278,7 +4403,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
-        val song = orderQueue?.firstOrNull { stableId(it) == id }
+        val song = snapshotOrderQueue().firstOrNull { stableId(it) == id }
             ?: return remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
         if (stableId(currentSong ?: song) == id && currentSong != null) {
             return remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
@@ -4363,14 +4488,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun qrBitmap(text: String, size: Int): Bitmap {
+        val key = "$text|$size"
+        synchronized(qrBitmapCache) {
+            qrBitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
+        }
         try {
             val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
-            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+            val pixels = IntArray(size * size)
+            var idx = 0
             for (y in 0 until size) {
                 for (x in 0 until size) {
-                    bitmap.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+                    pixels[idx++] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                 }
             }
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+            bitmap.setPixels(pixels, 0, size, 0, 0, size, size)
+            synchronized(qrBitmapCache) { qrBitmapCache[key] = bitmap }
             return bitmap
         } catch (e: Exception) {
             val fallback = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
@@ -4638,7 +4771,7 @@ class MainActivity : AppCompatActivity() {
         store.broadcastHistory.add(0, stamp + "  " + value)
         while (store.broadcastHistory.size > 100) store.broadcastHistory.removeAt(store.broadcastHistory.size - 1)
         saveState()
-        status!!.setText("包房广播：" + value + "（" + tableBroadcastSeconds + "秒）")
+        status?.setText("包房广播：" + value + "（" + tableBroadcastSeconds + "秒）")
         toast("广播已发送")
     }
 
@@ -4695,7 +4828,7 @@ class MainActivity : AppCompatActivity() {
             recorder!!.prepare()
             recorder!!.start()
             toast("开始录音")
-            status!!.setText("正在录音：" + currentRecording!!.getName())
+            status?.setText("正在录音：" + currentRecording!!.getName())
             if ("首页" == currentPage) showHome()
         } catch (e: Exception) {
             // 录音启动失败: 释放 recorder 并恢复麦克风输入占用。
@@ -4797,10 +4930,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun installApk(apk: File) {
         try {
-            val uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apk)
             val intent = Intent(Intent.ACTION_VIEW)
-            intent.setDataAndType(uri, "application/vnd.android.package-archive")
-            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apk)
+                intent.setDataAndType(uri, "application/vnd.android.package-archive")
+                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else {
+                intent.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive")
+                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
             startActivity(intent)
         } catch (e: Exception) {
             toast("无法打开安装器：" + e.message)
@@ -4830,10 +4968,10 @@ class MainActivity : AppCompatActivity() {
             clearLyrics()
             player!!.setOnPreparedListener(OnPreparedListener { mp: MediaPlayer? ->
                 player!!.start()
-                status!!.setText("正在播放影片：" + file.getName())
+                status?.setText("正在播放影片：" + file.getName())
             })
             player!!.setOnCompletionListener(OnCompletionListener { mp: MediaPlayer? ->
-                status!!.setText("影片播放完成：" + file.getName())
+                status?.setText("影片播放完成：" + file.getName())
                 if (autoNext && !orderQueue!!.isEmpty()) play(orderQueue.get(0))
             })
             player!!.setVideoURI(Uri.fromFile(file))
@@ -5333,8 +5471,40 @@ class MainActivity : AppCompatActivity() {
      */
     private fun hasPlayableLocalFile(song: Song?): Boolean {
         val path = song?.path?.takeIf { it.isNotEmpty() } ?: return false
+        if (knownLocalPathsReady && path in knownLocalPaths) return true
         val file = File(path)
-        return file.isFile && file.length() >= SongFileValidator.MIN_VALID_FILE_SIZE
+        val ok = file.isFile && file.length() >= SongFileValidator.MIN_VALID_FILE_SIZE
+        if (ok) knownLocalPaths.add(path)
+        return ok
+    }
+
+    /** O(1) 快速检查歌曲本地文件是否存在（列表滚动/弹窗/入队前使用，绝不在主线程做 8.6MB 校验或高频 stat）。 */
+    private fun isFastLocalFilePresent(song: Song?): Boolean {
+        if (song == null) return false
+        val directPath = song.path?.takeIf { it.isNotEmpty() }
+        val stdFile = SongOkDownloadManager.getLocalFile(song)
+        val stdPath = stdFile.absolutePath
+        if (knownLocalPathsReady) {
+            if (directPath != null && directPath in knownLocalPaths) return true
+            if (stdPath in knownLocalPaths) {
+                song.path = stdPath
+                return true
+            }
+            return false
+        }
+        if (directPath != null) {
+            val f = File(directPath)
+            if (f.isFile && f.length() >= SongFileValidator.MIN_VALID_FILE_SIZE) {
+                knownLocalPaths.add(directPath)
+                return true
+            }
+        }
+        if (stdFile.isFile && stdFile.length() >= SongFileValidator.MIN_VALID_FILE_SIZE) {
+            song.path = stdPath
+            knownLocalPaths.add(stdPath)
+            return true
+        }
+        return false
     }
 
     private fun play(song: Song?) {
@@ -5393,10 +5563,12 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             val f = File(localPath)
-            val inspection = SongFileValidator.inspect(f, SongFileValidator.requiresTransportStream(f))
-            if (!inspection.valid) {
-                Log.w(TAG, "Invalid local file: ${song.path}, ${inspection.reason}")
+            // 主线程只做廉价存在性与大小检查，绝不在此调用 SongFileValidator.inspect（8.6MB 阻塞导致老盒子 ANR）。
+            if (!f.isFile || f.length() < SongFileValidator.MIN_VALID_FILE_SIZE) {
+                Log.w(TAG, "Invalid local file: ${song.path}, size=${if (f.exists()) f.length() else -1}")
                 if (f.exists()) runCatching { f.delete() }
+                SongFileValidator.forget(f)
+                unmarkLocalSong(song, f)
                 song.path = null
                 toast("本地文件丢失，重新下载...")
                 startDownloadAndPlay(song)
@@ -5407,8 +5579,11 @@ class MainActivity : AppCompatActivity() {
                 "playLocalFile song=${stableId(song)} generation=$playbackGeneration " +
                     "startPositionMs=$startPositionMs path=${f.absolutePath} size=${f.length()}",
             )
-            // 自动清理以文件时间作为最近使用时间；每次实际播放都刷新，避免常唱歌曲被误删。
-            runCatching { f.setLastModified(System.currentTimeMillis()) }
+            // 自动清理以文件时间作为最近使用时间；刷新后同步更新校验缓存时间戳，避免下次重读 8.6MB。
+            runCatching {
+                f.setLastModified(System.currentTimeMillis())
+                SongFileValidator.updateModified(f)
+            }
             player!!.stopPlayback()
             setupPlayerListeners(song, startPositionMs, playbackGeneration)
             player!!.setVideoURI(Uri.fromFile(f))
@@ -5451,51 +5626,56 @@ class MainActivity : AppCompatActivity() {
                 finalFile.getParentFile().mkdirs()
                 tmpFile = File(finalFile.getParent(), finalFile.getName() + ".tmp")
 
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.setConnectTimeout(10000)
-                conn.setReadTimeout(30000)
-                conn.setRequestProperty("User-Agent", "ThunderSDK/4.1.3")
-                conn.connect()
+                var conn: HttpURLConnection? = null
+                var inputStream: InputStream? = null
+                var out: FileOutputStream? = null
+                try {
+                    conn = URL(url).openConnection() as HttpURLConnection
+                    conn.setConnectTimeout(10000)
+                    conn.setReadTimeout(30000)
+                    conn.setRequestProperty("User-Agent", "ThunderSDK/4.1.3")
+                    conn.connect()
 
-                val totalSize = conn.getContentLength().toLong()
-                val `in`: InputStream = BufferedInputStream(conn.getInputStream(), 262144)
-                val out = FileOutputStream(tmpFile)
+                    val totalSize = conn.contentLengthCompat()
+                    inputStream = BufferedInputStream(conn.getInputStream(), 262144)
+                    out = FileOutputStream(tmpFile)
 
-                val buf = ByteArray(262144) // 256KB buffer for speed
-                var downloaded: kotlin.Long = 0
-                var lastPct = 0
-                var lastTime = System.currentTimeMillis()
-                var lastBytes: kotlin.Long = 0
+                    val buf = ByteArray(262144) // 256KB buffer for speed
+                    var downloaded: kotlin.Long = 0
+                    var lastTime = System.currentTimeMillis()
+                    var lastBytes: kotlin.Long = 0
 
-                while (true) {
-                    val read = `in`.read(buf)
-                    if (read < 0) break
-                    out.write(buf, 0, read)
-                    downloaded += read.toLong()
+                    while (true) {
+                        val read = inputStream.read(buf)
+                        if (read < 0) break
+                        out.write(buf, 0, read)
+                        downloaded += read.toLong()
 
-                    // 每秒更新一次进度和速度
-                    val now = System.currentTimeMillis()
-                    if (now - lastTime > 1000) {
-                        val pct = if (totalSize > 0) (downloaded * 100 / totalSize).toInt() else 0
-                        val speed = downloaded - lastBytes
-                        lastPct = pct
-                        lastTime = now
-                        lastBytes = downloaded
-                        val p = pct
-                        val speedStr = formatSize(speed) + "/s"
-                        main.post(Runnable {
-                            updateDownloadProgress(song, p)
-                            if (textDownloadSpeed != null) textDownloadSpeed!!.setText(speedStr)
-                        })
+                        // 每秒更新一次进度和速度
+                        val now = System.currentTimeMillis()
+                        if (now - lastTime > 1000) {
+                            val pct = if (totalSize > 0) (downloaded * 100 / totalSize).toInt() else 0
+                            val speed = downloaded - lastBytes
+                            lastTime = now
+                            lastBytes = downloaded
+                            val p = pct
+                            val speedStr = formatSize(speed) + "/s"
+                            main.post(Runnable {
+                                updateDownloadProgress(song, p)
+                                if (textDownloadSpeed != null) textDownloadSpeed!!.setText(speedStr)
+                            })
+                        }
                     }
+                } finally {
+                    runCatching { out?.close() }
+                    runCatching { inputStream?.close() }
+                    runCatching { conn?.disconnect() }
                 }
-                out.close()
-                `in`.close()
-                conn.disconnect()
 
                 // 移到正式位置
                 tmpFile.renameTo(finalFile)
                 song.path = finalFile.getAbsolutePath()
+                markLocalSongAvailable(song, finalFile)
                 randomCandidates[stableId(song)] = song
 
                 main.post(Runnable {
@@ -5604,6 +5784,7 @@ class MainActivity : AppCompatActivity() {
                 songRetryCount++
                 val retry = songRetryCount
                 main.postDelayed(Runnable {
+                    if (generation != playbackGeneration || currentSong?.equals(song) != true) return@Runnable
                     toast("播放重试 " + retry + "/2")
                     playLocalFile(song)
                 }, 700L * retry)
@@ -5623,8 +5804,8 @@ class MainActivity : AppCompatActivity() {
      * 幂等：正在下载/已下载的会跳过。
      */
     private fun prefetchNextQueuedSong() {
-        val next = orderQueue.orEmpty().firstOrNull { song ->
-            !isDownloading(song) && !SongOkDownloadManager.isDownloaded(song)
+        val next = snapshotOrderQueue().firstOrNull { song ->
+            !isDownloading(song) && !isFastLocalFilePresent(song)
         } ?: return
         Log.i(TAG, "prefetch next queued song: ${stableId(next)} ${next.title}")
         MiliLog.info("PREFETCH id=${extractTid(next)} title=${next.title}")
@@ -5731,27 +5912,43 @@ class MainActivity : AppCompatActivity() {
         if (::stateDatabase.isInitialized) runCatching {
             stateIo.execute { stateDatabase.updateDownload(song, "queued", 0) }
         }
+        val lastPersistedPct = java.util.concurrent.atomic.AtomicInteger(-10)
         download(song, object : DownloadCallback {
             override fun onDownloadStart(song: Song) {
                 if (extraCallback != null) extraCallback.onDownloadStart(song)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "downloading", 0)
+                    stateIo.execute { stateDatabase.updateDownload(song, "downloading", 0) }
                 }
                 main.post(Runnable {
                     val task = downloads.firstOrNull { stableId(it.song) == stableId(song) }
                         ?: DownloadTask(song).also { downloads.add(it) }
                     task.state = "下载中"
                     task.progress = 0
-                    refreshSongAdapter()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    if (currentTabIndex == 6) {
+                        if (browseMode == "downloads" && modernSongAdapter != null &&
+                            visibleSongs.any { stableId(it) == stableId(song) }
+                        ) {
+                            refreshSongAdapter()
+                        } else {
+                            loadDownloadedList()
+                        }
+                    } else {
+                        refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
                 })
             }
 
             override fun onDownloadProgress(song: Song, progress: Int) {
                 if (extraCallback != null) extraCallback.onDownloadProgress(song, progress)
-                if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "downloading", progress)
+                // 进度写库走后台 stateIo 且按 5% 节流，彻底消除每 250ms 在主线程 SQLite fsync。
+                val prevDbPct = lastPersistedPct.get()
+                if (::stateDatabase.isInitialized && (progress >= 99 || progress - prevDbPct >= 5)) {
+                    if (lastPersistedPct.compareAndSet(prevDbPct, progress)) {
+                        runCatching {
+                            stateIo.execute { stateDatabase.updateDownload(song, "downloading", progress) }
+                        }
+                    }
                 }
                 main.post(Runnable {
                     for (task in downloads) {
@@ -5760,7 +5957,10 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    // 下载页仅原地刷新 Adapter（复用 ViewHolder、保留焦点），绝不每 250ms 重建整页！
+                    if (currentTabIndex == 6 && browseMode == "downloads") {
+                        refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
                 })
             }
@@ -5773,11 +5973,12 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadComplete(song: Song, localPath: String) {
                 if (extraCallback != null) extraCallback.onDownloadComplete(song, localPath)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.removeDownload(song)
+                    stateIo.execute { stateDatabase.removeDownload(song) }
                 }
                 main.post(Runnable {
                     downloads.removeAll { stableId(it.song) == stableId(song) }
                     song.path = localPath
+                    markLocalSongAvailable(song, File(localPath))
                     // 立刻进公放候选缓存：不必等下次预热扫描，新下载的歌马上能被随机到。
                     randomCandidates[stableId(song)] = song
                     refreshSongAdapter()
@@ -5800,7 +6001,7 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadFailed(song: Song, error: String) {
                 if (extraCallback != null) extraCallback.onDownloadFailed(song, error)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "failed", 0, error = error)
+                    stateIo.execute { stateDatabase.updateDownload(song, "failed", 0, error = error) }
                 }
                 main.post(Runnable {
                     val wasPendingQueue = pendingQueueSongIds.remove(stableId(song))
@@ -5812,7 +6013,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     refreshSongAdapter()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    if (currentTabIndex == 6 && browseMode == "downloads") refreshSongAdapter()
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                 })
@@ -6161,7 +6362,7 @@ class MainActivity : AppCompatActivity() {
                 if (originalVocal) IjkMediaPlayer.AUDIO_CHANNEL_LEFT else IjkMediaPlayer.AUDIO_CHANNEL_RIGHT
             }
             videoPlayer.selectAudioChannel(channel, volume)
-            status!!.setText((if (originalVocal) "原唱" else "伴唱") + "(声道" + currentSong!!.accomp + ")")
+            status?.setText((if (originalVocal) "原唱" else "伴唱") + "(声道" + currentSong!!.accomp + ")")
             return true
         } catch (e: Exception) {
             return false
@@ -6277,7 +6478,7 @@ class MainActivity : AppCompatActivity() {
             embeddedMainTrackOriginal = originalVocal
             pendingVocalPosition = adjustedAudioPosition(positionMs)
             currentVocalPath = path
-            val candidate = KtvPlaybackEngine(this)
+            val candidate = KtvPlaybackEngine(applicationContext)
             embeddedVocalEngine = candidate
             vocalPlayerPrepared = false
             candidate.setVolume(0f, 0f)
@@ -6505,7 +6706,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSongActions(song: Song) {
-        val hasLocalFile = hasValidLocalSongFile(song)
+        val hasLocalFile = hasPlayableLocalFile(song) || isFastLocalFilePresent(song)
         val isFavorite = store.isFavorite(song)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6710,11 +6911,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshLibrary(after: Runnable?) {
-        // 曲库变化后远程搜索结果缓存立即失效，避免还搜到已隐藏/已删除的歌。
-        remoteSearchCache.clear()
+        // 曲库变化后所有搜索/浏览缓存立即失效，避免还搜到已隐藏/已删除的歌。
+        synchronized(remoteSearchCache) { remoteSearchCache.clear() }
+        synchronized(remoteHotCache) { remoteHotCache.clear() }
+        synchronized(quickSearchCache) { quickSearchCache.clear() }
+        synchronized(singerPageCache) { singerPageCache.clear() }
+        synchronized(categoryPageCache) { categoryPageCache.clear() }
+        cachedLocalCatalog = null
         busy(true, "正在扫描曲库...")
         io.execute(Runnable {
-            val locals = library.scanLocal().size
+            // /storage/ 各挂载点在老盒子上可能永久挂死，统一通过带超时的独立守护线程扫描。
+            val scanned = scanWithTimeout(RANDOM_SCAN_TIMEOUT_MS) { library.scanLocal() }
+            val locals = scanned?.size ?: 0
+            // 同步刷新 O(1) 本地文件集合（扫描本 App 云曲目录，轻量不读文件内容）。
+            val cloudDir = downloadedSongDirectory()
+            val foundPaths = HashSet<String>()
+            cloudDir.listFiles().orEmpty().forEach { f ->
+                if (f.isFile && !f.name.endsWith(".download") && f.length() >= SongFileValidator.MIN_VALID_FILE_SIZE) {
+                    foundPaths.add(f.absolutePath)
+                }
+            }
+            scanned?.forEach { s ->
+                s.path?.takeIf { it.isNotEmpty() }?.let { foundPaths.add(it) }
+            }
+            knownLocalPaths.clear()
+            knownLocalPaths.addAll(foundPaths)
+            knownLocalPathsReady = true
             library.loadCachedRemote()
             main.post(Runnable {
                 busy(
@@ -7827,13 +8049,24 @@ class MainActivity : AppCompatActivity() {
      * 真正变化时才写 View, 因此可以安全地由 `lyricTicker` 每 500ms 调用一次。
      */
     private fun refreshNowPlayingLabels() {
+        val cur = currentSong
+        val queue = orderQueue
+        val curIndex = if (cur != null && queue != null) queue.indexOf(cur) else -1
+        val nextSong = when {
+            curIndex >= 0 -> queue?.getOrNull(curIndex + 1)
+            cur == null -> queue?.firstOrNull()
+            else -> queue?.firstOrNull { cur != it }
+        }
+        val key = "${cur?.let(::stableId).orEmpty()}|${cur?.title.orEmpty()}|${nextSong?.let(::stableId).orEmpty()}|${nextSong?.title.orEmpty()}"
+        if (key == lastNowPlayingKey) return
+        lastNowPlayingKey = key
         val nowNext = nowNextText()
         val combined = nowNext.combined()
         if (fullScreenSongInfo?.text?.toString() != combined) fullScreenSongInfo?.text = combined
         if (homePlayerTitle?.text?.toString() != combined) homePlayerTitle?.text = combined
-        val singer = currentSong?.singer.orEmpty()
+        val singer = cur?.singer.orEmpty()
         if (homePlayerSinger?.text?.toString() != singer) homePlayerSinger?.setText(singer)
-        val title = currentSong?.title ?: "未播放"
+        val title = cur?.title ?: "未播放"
         if (playerSongTitle?.text?.toString() != title) playerSongTitle?.setText(title)
         if (playerSongSinger?.text?.toString() != singer) playerSongSinger?.setText(singer)
         val tip = "当前: " + nowNext.current + "  下首: " + nowNext.next
@@ -7995,22 +8228,7 @@ class MainActivity : AppCompatActivity() {
         confirm.text = "一键点歌(${immediateRecommendations.size}首)"
         confirm.isEnabled = immediateRecommendations.isNotEmpty()
         confirm.alpha = if (immediateRecommendations.isEmpty()) 0.55f else 1f
-        io.execute {
-            val quickSongs = library.muse.quickSongs(30)
-            val quickRecommendations = (historySnapshot.asSequence() + queueSnapshot.asSequence() +
-                quickSongs.asSequence() + immediateRecommendations.asSequence())
-                .distinctBy(::stableId)
-                .take(10)
-                .toList()
-            main.post {
-                if (!dialog.isShowing) return@post
-                selected.clear()
-                selected.addAll(quickRecommendations)
-                populateRecommendationGrid(grid, quickRecommendations, historySnapshot)
-                confirm.text = "一键点歌(${quickRecommendations.size}首)"
-                confirm.isEnabled = quickRecommendations.isNotEmpty()
-                confirm.alpha = if (quickRecommendations.isEmpty()) 0.55f else 1f
-            }
+        searchDbExecutor.execute {
             val hotSongs = library.muse.hotSongs(0, 30)
             val recommendations = (historySnapshot.asSequence() + queueSnapshot.asSequence() +
                 hotSongs.asSequence() + immediateRecommendations.asSequence())
@@ -8469,7 +8687,7 @@ class MainActivity : AppCompatActivity() {
             busy(true, "曲库加载中...")
             return
         }
-        io.execute {
+        searchDbExecutor.execute {
             val playlists = library.muse.rankPlaylists()
             main.post {
                 if (currentTabIndex != 9 || browseMode != "rank") return@post
@@ -8669,16 +8887,14 @@ class MainActivity : AppCompatActivity() {
      * 标签组歌单网格页(金调同款): 如"戏曲"组 → 黄梅戏/京剧/粤剧…剧种歌单。
      * 组不存在或为空时回退到按关键词搜索分类歌单, 保证永远有可用落点。
      */
-    private fun loadTagGroupPage(groupName: String) {
+    private fun loadTagGroupPage(groupName: String, resetPage: Boolean = true) {
         if (!library.muse.isAvailable()) {
             catalogRefreshPending = true
             busy(true, "曲库加载中...")
             return
         }
-        if (library.muse.tagGroupPlaylistCount(groupName) <= 0) {
-            openCategoryPlaylistByKeyword(groupName)
-            return
-        }
+        val sameGroup = browseMode == "tag_group" && browseParam == groupName
+        if (resetPage || !sameGroup) browsePage = 0
         searchScope = "none"
         activeSearchQuery = ""
         setSearchText("")
@@ -8696,9 +8912,16 @@ class MainActivity : AppCompatActivity() {
         val requestVersion = ++browseRequestVersion
         val requestedPage = browsePage
         val pageSize = 12
-        io.execute {
-            val playlists = library.muse.tagGroupPlaylists(groupName, requestedPage * pageSize, pageSize)
+        searchDbExecutor.execute {
             val total = library.muse.tagGroupPlaylistCount(groupName)
+            if (total <= 0) {
+                main.post {
+                    if (requestVersion != browseRequestVersion || browseMode != "tag_group") return@post
+                    openCategoryPlaylistByKeyword(groupName)
+                }
+                return@execute
+            }
+            val playlists = library.muse.tagGroupPlaylists(groupName, requestedPage * pageSize, pageSize)
             main.post {
                 if (requestVersion != browseRequestVersion || browseMode != "tag_group" || browsePage != requestedPage
                 ) return@post
@@ -8749,9 +8972,11 @@ class MainActivity : AppCompatActivity() {
             busy(true, "曲库加载中...")
             return
         }
-        io.execute {
+        val requestVersion = ++browseRequestVersion
+        searchDbExecutor.execute {
             val playlists = library.muse.categoryPlaylists(keyword, 0, 1)
             main.post {
+                if (requestVersion != browseRequestVersion || isFinishing || isDestroyed) return@post
                 val first = playlists.firstOrNull()
                 if (first == null) loadCategoryPlaylists() else openCategoryPlaylist(first)
             }
@@ -8765,9 +8990,34 @@ class MainActivity : AppCompatActivity() {
         val requestedPage = browsePage
         val requestedQuery = query.trim()
         val pageSize = 12
-        io.execute {
-            val playlists = library.muse.categoryPlaylists(requestedQuery, requestedPage * pageSize, pageSize)
-            val total = library.muse.categoryPlaylistCount(requestedQuery)
+        val cacheKey = "$requestedQuery|$requestedPage"
+        val cached = synchronized(categoryPageCache) { categoryPageCache[cacheKey] }
+        if (cached != null) {
+            browseTotalCount = cached.second
+            browseTotalPages = (cached.second + pageSize - 1) / pageSize
+            visiblePlaylists.clear()
+            visiblePlaylists.addAll(cached.first)
+            songList?.apply {
+                dividerHeight = 0
+                adapter = PlaylistGridAdapter(this@MainActivity, cached.first) { playlist ->
+                    openCategoryPlaylist(playlist)
+                }
+            }
+            updatePageInfo()
+            return
+        }
+        val signal = nextSearchSignal()
+        searchDbExecutor.execute {
+            if (requestVersion != browseRequestVersion) return@execute
+            val playlists = library.muse.categoryPlaylists(requestedQuery, requestedPage * pageSize, pageSize, signal)
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@execute
+            val countKey = "cat_count|$requestedQuery"
+            val cachedTotal = synchronized(browseCountCache) { browseCountCache[countKey] }
+            val total = cachedTotal ?: library.muse.categoryPlaylistCount(requestedQuery, signal).also {
+                if (!signal.isCanceled) synchronized(browseCountCache) { browseCountCache[countKey] = it }
+            }
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@execute
+            synchronized(categoryPageCache) { categoryPageCache[cacheKey] = playlists to total }
             main.post {
                 if (requestVersion != browseRequestVersion || browseMode != "category_list" ||
                     browsePage != requestedPage || activeSearchQuery != requestedQuery
@@ -8811,46 +9061,88 @@ class MainActivity : AppCompatActivity() {
         val requestVersion = ++browseRequestVersion
         val requestedPage = browsePage
         val requestedQuery = query.trim()
-        io.execute {
-            val songs = if (requestedQuery.isEmpty()) {
-                library.muse.hotSongs(requestedPage * 6, 6)
+        val cacheKey = "$requestedQuery|$requestedPage"
+        val cached = synchronized(quickSearchCache) { quickSearchCache[cacheKey] }
+        if (cached != null) {
+            applyQuickSearchResult(cached.first, cached.second, cached.third)
+            return
+        }
+        val signal = nextSearchSignal()
+        searchDbExecutor.execute {
+            if (requestVersion != browseRequestVersion) return@execute
+            val countKey = "quick_count|$requestedQuery"
+            val cachedTotal = synchronized(browseCountCache) { browseCountCache[countKey] }
+            val fetchLimit = if (cachedTotal != null) 6 else 7
+            val rawSongs = if (requestedQuery.isEmpty()) {
+                library.muse.hotSongs(requestedPage * 6, fetchLimit, signal)
             } else {
-                library.muse.searchSongs(requestedQuery, requestedPage * 6, 6)
+                library.muse.searchSongs(requestedQuery, requestedPage * 6, fetchLimit, null, signal)
             }
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@execute
             val singers = if (requestedQuery.isEmpty()) {
-                library.muse.singers("", "", requestedPage * 4, 4)
+                library.muse.singers("", "", requestedPage * 4, 4, signal)
             } else {
-                library.muse.searchSingers(requestedQuery, "", "", requestedPage * 4, 4)
+                library.muse.searchSingers(requestedQuery, "", "", requestedPage * 4, 4, signal)
             }
-            val total = if (requestedQuery.isEmpty()) {
-                library.muse.songCount()
-            } else {
-                library.muse.searchSongCount(requestedQuery)
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@execute
+            val hasMore = cachedTotal == null && rawSongs.size > 6
+            val songs = if (rawSongs.size > 6) rawSongs.subList(0, 6).toList() else rawSongs.toList()
+            val provisionalTotal = cachedTotal ?: when {
+                requestedQuery.isEmpty() -> library.muse.songCount().also {
+                    synchronized(browseCountCache) { browseCountCache[countKey] = it }
+                }
+                !hasMore -> (requestedPage * 6 + songs.size).also {
+                    synchronized(browseCountCache) { browseCountCache[countKey] = it }
+                }
+                else -> (requestedPage + 2) * 6
+            }
+            if (cachedTotal != null || requestedQuery.isEmpty() || !hasMore) {
+                synchronized(quickSearchCache) { quickSearchCache[cacheKey] = Triple(songs, singers, provisionalTotal) }
             }
             main.post {
                 if (requestVersion != browseRequestVersion || browseMode != "quick" ||
                     browsePage != requestedPage || activeSearchQuery != requestedQuery
                 ) return@post
-                browseTotalCount = total
-                browseTotalPages = (total + 5) / 6
-                visibleSongs.clear()
-                visibleSongs.addAll(songs)
-                visibleSingers.clear()
-                visibleSingers.addAll(singers)
-                songList?.apply {
-                    dividerHeight = 0
-                    adapter = QuickSearchAdapter(
-                        this@MainActivity,
-                        singers,
-                        songs,
-                        onSingerClick = { singer -> loadSingerSongs(singer.getOrNull(0), singer.getOrNull(1)) },
-                        onSongClick = { song -> addToQueue(song) },
-                        onSongMore = { song -> showSongActions(song) },
-                    )
+                applyQuickSearchResult(songs, singers, provisionalTotal)
+            }
+            // 若首屏未缓存总数且还有下一页，拆出异步 COUNT 回填页码，避免阻塞首屏展示。
+            if (cachedTotal == null && requestedQuery.isNotEmpty() && hasMore) {
+                val exactTotal = library.muse.searchSongCount(requestedQuery, null, signal)
+                if (!signal.isCanceled && exactTotal > 0) {
+                    synchronized(browseCountCache) { browseCountCache[countKey] = exactTotal }
+                    synchronized(quickSearchCache) { quickSearchCache[cacheKey] = Triple(songs, singers, exactTotal) }
+                    main.post {
+                        if (requestVersion != browseRequestVersion || browseMode != "quick" ||
+                            browsePage != requestedPage || activeSearchQuery != requestedQuery
+                        ) return@post
+                        browseTotalCount = exactTotal
+                        browseTotalPages = (exactTotal + 5) / 6
+                        updatePageInfo()
+                    }
                 }
-                updatePageInfo()
             }
         }
+    }
+
+    private fun applyQuickSearchResult(songs: List<Song>, singers: List<Array<String?>>, total: Int) {
+        browseTotalCount = total
+        browseTotalPages = (total + 5) / 6
+        visibleSongs.clear()
+        visibleSongs.addAll(songs)
+        visibleSingers.clear()
+        visibleSingers.addAll(singers)
+        songList?.apply {
+            dividerHeight = 0
+            adapter = QuickSearchAdapter(
+                this@MainActivity,
+                singers,
+                songs,
+                onSingerClick = { singer -> loadSingerSongs(singer.getOrNull(0), singer.getOrNull(1)) },
+                onSongClick = { song -> addToQueue(song) },
+                onSongMore = { song -> showSongActions(song) },
+            )
+        }
+        updatePageInfo()
     }
 
     /**
@@ -8862,15 +9154,22 @@ class MainActivity : AppCompatActivity() {
         setupTabs()
         listTitle!!.setText("语种点歌")
         if (library.muse.isAvailable()) {
-            currentCategories.clear()
-            currentCategories.addAll(library.muse.languages())
-            currentCategoryIndex = 0
-            updateCategories()
-            if (!currentCategories.isEmpty()) {
-                browseMode = "language"
-                browseParam = currentCategories.get(0)
-                browsePage = 0
-                loadBrowsePage()
+            val requestVersion = ++browseRequestVersion
+            searchDbExecutor.execute {
+                val langs = library.muse.languages()
+                main.post {
+                    if (requestVersion != browseRequestVersion || currentTabIndex != 2) return@post
+                    currentCategories.clear()
+                    currentCategories.addAll(langs)
+                    currentCategoryIndex = 0
+                    updateCategories()
+                    if (!currentCategories.isEmpty()) {
+                        browseMode = "language"
+                        browseParam = currentCategories.get(0)
+                        browsePage = 0
+                        loadBrowsePage()
+                    }
+                }
             }
         }
     }
@@ -8901,10 +9200,10 @@ class MainActivity : AppCompatActivity() {
     /**
      * 加载歌手列表
      */
-    private fun loadSingers() {
+    private fun loadSingers(initialCategory: String = "全部", initialQuery: String = "", initialPage: Int = 0) {
         searchScope = "singer"
-        activeSearchQuery = ""
-        setSearchText("")
+        activeSearchQuery = initialQuery
+        setSearchText(initialQuery)
         currentTabIndex = 1
         showSubPageShell("主页 / 歌星")
         setupTabs()
@@ -8917,10 +9216,10 @@ class MainActivity : AppCompatActivity() {
         currentCategories.add("港台女")
         currentCategories.add("中国组合")
         currentCategories.add("外国组合")
-        currentCategoryIndex = 0
+        currentCategoryIndex = currentCategories.indexOf(initialCategory).takeIf { it >= 0 } ?: 0
         updateCategories()
-        browsePage = 0
-        loadSingerList("全部")
+        browsePage = initialPage
+        loadSingerList(currentCategories[currentCategoryIndex], initialQuery)
     }
 
     private fun loadSingerList(type: String?, query: String = activeSearchQuery) {
@@ -8938,17 +9237,40 @@ class MainActivity : AppCompatActivity() {
         val pageSize = 8
         val offset = requestedPage * pageSize
         val (areaFilter, typeFilter) = singerFilter(type)
-        io.execute(Runnable {
+        val cacheKey = "$areaFilter|$typeFilter|$requestedQuery|$requestedPage"
+        val cached = synchronized(singerPageCache) { singerPageCache[cacheKey] }
+        if (cached != null) {
+            browseTotalCount = cached.second
+            browseTotalPages = (cached.second + pageSize - 1) / pageSize
+            visibleSingers.clear()
+            visibleSingers.addAll(cached.first)
+            songList!!.dividerHeight = 0
+            songList!!.adapter = SingerGridAdapter(this, cached.first) { singer ->
+                loadSingerSongs(singer.getOrNull(0), singer.getOrNull(1))
+            }
+            updatePageInfo()
+            return
+        }
+        val signal = nextSearchSignal()
+        searchDbExecutor.execute(Runnable {
+            if (requestVersion != browseRequestVersion) return@Runnable
             val singers: MutableList<Array<String?>> = if (requestedQuery.isEmpty()) {
-                library.muse.singers(areaFilter, typeFilter, offset, pageSize)
+                library.muse.singers(areaFilter, typeFilter, offset, pageSize, signal)
             } else {
-                library.muse.searchSingers(requestedQuery, areaFilter, typeFilter, offset, pageSize)
+                library.muse.searchSingers(requestedQuery, areaFilter, typeFilter, offset, pageSize, signal)
             }
-            val total = if (requestedQuery.isEmpty()) {
-                library.muse.singerCount(areaFilter, typeFilter)
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@Runnable
+            val countKey = "singer_count|$areaFilter|$typeFilter|$requestedQuery"
+            val cachedTotal = synchronized(browseCountCache) { browseCountCache[countKey] }
+            val total = cachedTotal ?: (if (requestedQuery.isEmpty()) {
+                library.muse.singerCount(areaFilter, typeFilter, signal)
             } else {
-                library.muse.searchSingerCount(requestedQuery, areaFilter, typeFilter)
+                library.muse.searchSingerCount(requestedQuery, areaFilter, typeFilter, signal)
+            }).also {
+                if (!signal.isCanceled) synchronized(browseCountCache) { browseCountCache[countKey] = it }
             }
+            if (signal.isCanceled || requestVersion != browseRequestVersion) return@Runnable
+            synchronized(singerPageCache) { singerPageCache[cacheKey] = singers to total }
             main.post(Runnable {
                 if (requestVersion != browseRequestVersion || browseMode != "singer_list" ||
                     browseParam.orEmpty() != requestedType || browsePage != requestedPage ||
@@ -9075,20 +9397,28 @@ class MainActivity : AppCompatActivity() {
         val requestedPage = browsePage
         val requestVersion = ++browseRequestVersion
         val pageSize = MuseDatabase.PAGE_SIZE
-        io.execute {
-            val localSongs = localSongInventory()
-            downloads.asSequence().map { it.song }
-                .plus(library.allSongs().asSequence())
-                .forEach { song ->
-                if (song.hasLocalFile() || isDownloaded(song)) {
-                    localSongs.getOrPut(stableId(song)) { song }
-                }
+        val downloadsSnapshot = downloads.map { it.song }
+        searchDbExecutor.execute {
+            if (requestVersion != browseRequestVersion) return@execute
+            val allLocal = cachedLocalCatalog ?: run {
+                val localSongs = localSongInventory()
+                downloadsSnapshot.asSequence()
+                    .plus(library.allSongs().asSequence())
+                    .forEach { song ->
+                        if (song.hasLocalFile() || isDownloaded(song)) {
+                            localSongs.getOrPut(stableId(song)) { song }
+                        }
+                    }
+                localSongs.values.toList().also { cachedLocalCatalog = it }
             }
-            val filtered = localSongs.values.filter {
+            val filtered = allLocal.filter {
                 val languageMatches = language.isEmpty() || language == "全部" || it.language == language
-                val text = listOf(it.title, it.singer, it.pinyin, it.pinyinFull)
-                    .joinToString(" ").uppercase(Locale.ROOT)
-                languageMatches && (query.isEmpty() || query in text)
+                val matchesQuery = query.isEmpty() ||
+                    it.title.orEmpty().uppercase(Locale.ROOT).contains(query) ||
+                    it.singer.orEmpty().uppercase(Locale.ROOT).contains(query) ||
+                    it.pinyin.orEmpty().uppercase(Locale.ROOT).contains(query) ||
+                    it.pinyinFull.orEmpty().uppercase(Locale.ROOT).contains(query)
+                languageMatches && matchesQuery
             }
             val from = (requestedPage * pageSize).coerceAtMost(filtered.size)
             val page = filtered.drop(from).take(pageSize)
@@ -9146,15 +9476,21 @@ class MainActivity : AppCompatActivity() {
             busy(true, "曲库加载中...")
             return
         }
-        // 从数据库查询收藏歌曲
-        io.execute(Runnable {
-            val result: MutableList<Song> = ArrayList<Song>()
-            for (songId in store.favoriteIds) {
-                val song = library.muse.songById(songId)
-                    ?: library.allSongs().firstOrNull { stableId(it) == songId }
+        val requestVersion = ++browseRequestVersion
+        val favoriteSnapshot = store.favoriteIds.toList()
+        // 批量按 ID 查询收藏歌曲（消除 N+1 单条查询），并校验版本避免离开页面后覆盖列表。
+        searchDbExecutor.execute(Runnable {
+            val dbSongs = library.muse.songsByIds(favoriteSnapshot)
+            val byId = HashMap<String, Song>(dbSongs.size)
+            dbSongs.forEach { s -> byId[stableId(s)] = s }
+            val fallbackSongs = if (byId.size < favoriteSnapshot.size) library.allSongs() else emptyList()
+            val result: MutableList<Song> = ArrayList(favoriteSnapshot.size)
+            for (songId in favoriteSnapshot) {
+                val song = byId[songId] ?: fallbackSongs.firstOrNull { stableId(it) == songId }
                 if (song != null) result.add(song)
             }
             main.post(Runnable {
+                if (requestVersion != browseRequestVersion || browseMode != "favorites") return@Runnable
                 visibleSongs.clear()
                 visibleSongs.addAll(result)
                 updateCategories()
@@ -9459,9 +9795,12 @@ class MainActivity : AppCompatActivity() {
         downloadedSongDirectory().listFiles().orEmpty().forEach { file ->
             if (file.isFile) {
                 cleanupSidecars(file)
+                SongFileValidator.forget(file)
                 runCatching { file.delete() }
             }
         }
+        knownLocalPaths.clear()
+        cachedLocalCatalog = null
         downloads.clear()
         runCatching { stateDatabase.clearDownloads() }
     }
@@ -9478,17 +9817,24 @@ class MainActivity : AppCompatActivity() {
         SongCacheGuard.protectedProvider = {
             buildSet {
                 currentSong?.filename?.takeIf(String::isNotEmpty)?.let(::add)
-                orderQueue.orEmpty().mapNotNullTo(this) { it.filename?.takeIf(String::isNotEmpty) }
+                snapshotOrderQueue().mapNotNullTo(this) { it.filename?.takeIf(String::isNotEmpty) }
             }
         }
         SongCacheGuard.evictedListener = { names ->
             if (names.isNotEmpty()) {
-                // 淘汰后让内存里的 Song.path 失效，避免播放到已删除的文件再触发一次失败重试。
+                // 淘汰后让内存里的 Song.path / knownLocalPaths / randomCandidates 同步失效。
                 runCatching {
                     val removed = HashSet(names)
+                    val cacheDir = SongCacheGuard.cacheDir()
+                    names.forEach { fileName ->
+                        knownLocalPaths.remove(File(cacheDir, fileName).absolutePath)
+                    }
+                    cachedLocalCatalog = null
+                    randomCandidates.entries.removeAll { it.value.filename in removed }
                     library.allSongs().forEach { song ->
                         val filename = song.filename
                         if (filename != null && removed.contains(filename)) {
+                            song.path?.let { knownLocalPaths.remove(it) }
                             song.path = null
                             if (::stateDatabase.isInitialized) {
                                 runCatching { stateDatabase.removeDownload(song) }
@@ -10172,115 +10518,158 @@ class MainActivity : AppCompatActivity() {
         listOf(key.mode, key.param, key.language, key.searchQuery).joinToString("\u0001")
 
     private fun requestBrowsePage(key: BrowseCacheKey, requestVersion: Int, display: Boolean) {
+        val signal = if (display) nextSearchSignal() else null
         if (display) synchronized(browseDisplayRequests) { browseDisplayRequests[key] = requestVersion }
         synchronized(browseRequestsInFlight) {
             if (!browseRequestsInFlight.add(key)) return
         }
-        io.execute(Runnable {
+        searchDbExecutor.execute(Runnable {
             try {
-                val result = queryBrowsePage(key)
-                synchronized(browsePageCache) { browsePageCache[key] = result }
+                // 队列中已过期的任务直接跳过，避免无意义查库。
+                if (display && requestVersion != browseRequestVersion) return@Runnable
+                if (!display && requestVersion != browseRequestVersion) return@Runnable
+                val countKey = browseCountKey(key)
+                val cachedCount = synchronized(browseCountCache) { browseCountCache[countKey] }
+                val fetchResult = queryBrowsePageSongs(key, cachedCount, signal)
+                if (signal?.isCanceled == true) return@Runnable
+                val result = BrowsePageResult(fetchResult.songs, fetchResult.provisionalTotal)
+                val countKnown = fetchResult.countKnown
+                if (countKnown) {
+                    synchronized(browsePageCache) { browsePageCache[key] = result }
+                }
                 val displayVersion = synchronized(browseDisplayRequests) { browseDisplayRequests.remove(key) }
-                if (displayVersion != null) main.post { applyBrowsePage(key, result, displayVersion) }
-                prefetchBrowseNeighbors(key, result.total)
+                if (displayVersion != null) {
+                    main.post { applyBrowsePage(key, result, displayVersion) }
+                }
+                // 若首屏未缓存总数且还有下一页，先渲染首屏，再紧接着异步补算精确总页数。
+                if (!countKnown && (!display || requestVersion == browseRequestVersion)) {
+                    val exactTotal = queryBrowseCount(key, signal)
+                    if (signal?.isCanceled != true && exactTotal >= 0) {
+                        synchronized(browseCountCache) { browseCountCache[countKey] = exactTotal }
+                        val exactResult = BrowsePageResult(fetchResult.songs, exactTotal)
+                        synchronized(browsePageCache) { browsePageCache[key] = exactResult }
+                        if (displayVersion != null) {
+                            main.post {
+                                if (displayVersion == browseRequestVersion && key.mode == browseMode &&
+                                    key.param == browseParam.orEmpty() && key.page == browsePage &&
+                                    key.language == searchLanguage && key.searchQuery == activeSearchQuery
+                                ) {
+                                    browseTotalCount = exactTotal
+                                    browseTotalPages = (exactTotal + key.pageSize - 1) / key.pageSize
+                                    updatePageInfo()
+                                }
+                            }
+                        }
+                        // 仅当本次是用户真正展示的当前页请求时，才预取相邻页（彻底杜绝 67,000 页无限递归预取雪崩！）。
+                        if (display && displayVersion != null && displayVersion == browseRequestVersion) {
+                            prefetchBrowseNeighbors(key, exactTotal, displayVersion)
+                        }
+                    }
+                } else if (display && displayVersion != null && displayVersion == browseRequestVersion) {
+                    prefetchBrowseNeighbors(key, result.total, displayVersion)
+                }
             } finally {
                 synchronized(browseRequestsInFlight) { browseRequestsInFlight.remove(key) }
             }
         })
     }
 
-    private fun queryBrowsePage(key: BrowseCacheKey): BrowsePageResult {
-            var songs: MutableList<Song>? = null
-            val countKey = browseCountKey(key)
-            var total = synchronized(browseCountCache) { browseCountCache[countKey] } ?: -1
-            val offset = key.page * key.pageSize
-            if (library.muse.isAvailable()) {
-                when (key.mode) {
-                    "hot" -> {
-                        songs = library.muse.hotSongs(offset, key.pageSize)
-                        if (total < 0) total = library.muse.songCount()
-                    }
+    private data class BrowseSongsFetch(
+        val songs: List<Song>,
+        val provisionalTotal: Int,
+        val countKnown: Boolean,
+    )
 
-                    "guess" -> {
-                        songs = library.muse.hotSongs(offset, key.pageSize)
-                        if (total < 0) total = library.muse.songCount()
-                    }
-
-                    "rank" -> {
-                        songs = library.muse.rankSongs(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.rankSongCount(key.param)
-                    }
-
-                    "language" -> {
-                        songs = library.muse.songsByLanguage(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countByLanguage(key.param)
-                    }
-
-                    "wordcount" -> {
-                        val wc = parseIntSafe(key.param, 0)
-                        songs = library.muse.songsByWordCount(wc, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countByWordCount(wc)
-                    }
-
-                    "singer" -> {
-                        songs = library.muse.songsBySingerName(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSongsBySingerName(key.param)
-                    }
-
-                    "singer_id" -> {
-                        songs = library.muse.songsBySinger(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSongsBySinger(key.param)
-                    }
-
-                    "singer_id_search" -> {
-                        songs = library.muse.searchSongsBySinger(key.param, key.searchQuery, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSearchSongsBySinger(key.param, key.searchQuery)
-                    }
-
-                    "search" -> {
-                        songs = library.muse.searchSongs(key.param, offset, key.pageSize, key.language)
-                        if (total < 0) total = library.muse.searchSongCount(key.param, key.language)
-                    }
-
-                    "favorite" -> {
-                        // 收藏功能暂未实现,返回空列表
-                        songs = ArrayList<Song>()
-                        total = 0
-                    }
-
-                    "playlist" -> {
-                        // 歌单查询(通过歌单名称查找 ID)
-                        val plist: MutableList<Array<String?>> = library.muse.playlists(0, 100)
-                        var playlistId = ""
-                        for (p in plist) {
-                            if (key.param == p[1]) {
-                                playlistId = p[0].orEmpty()
-                                break
-                            }
-                        }
-                        if (!playlistId.isEmpty()) {
-                            songs = library.muse.songsInPlaylist(playlistId, offset, key.pageSize)
-                            if (total < 0) total = library.muse.playlistSongCount(playlistId)
-                        } else {
-                            songs = ArrayList<Song>()
-                            total = 0
+    private fun queryBrowsePageSongs(
+        key: BrowseCacheKey,
+        cachedCount: Int?,
+        signal: android.os.CancellationSignal?,
+    ): BrowseSongsFetch {
+        val offset = key.page * key.pageSize
+        val needProbeMore = cachedCount == null
+        val fetchLimit = if (needProbeMore) key.pageSize + 1 else key.pageSize
+        var rawSongs: MutableList<Song>? = null
+        var resolvedTotal = cachedCount ?: -1
+        if (library.muse.isAvailable()) {
+            when (key.mode) {
+                "hot", "guess" -> {
+                    rawSongs = library.muse.hotSongs(offset, fetchLimit, signal)
+                    if (resolvedTotal < 0) resolvedTotal = library.muse.songCount()
+                }
+                "rank" -> rawSongs = library.muse.rankSongs(key.param, offset, fetchLimit, signal)
+                "language" -> rawSongs = library.muse.songsByLanguage(key.param, offset, fetchLimit, signal)
+                "wordcount" -> rawSongs = library.muse.songsByWordCount(parseIntSafe(key.param, 0), offset, fetchLimit, signal)
+                "singer" -> rawSongs = library.muse.songsBySingerName(key.param, offset, fetchLimit)
+                "singer_id" -> rawSongs = library.muse.songsBySinger(key.param, offset, fetchLimit, signal)
+                "singer_id_search" -> rawSongs = library.muse.searchSongsBySinger(key.param, key.searchQuery, offset, fetchLimit, signal)
+                "search" -> rawSongs = library.muse.searchSongs(key.param, offset, fetchLimit, key.language, signal)
+                "favorite" -> {
+                    rawSongs = ArrayList()
+                    resolvedTotal = 0
+                }
+                "playlist" -> {
+                    val plist: MutableList<Array<String?>> = library.muse.playlists(0, 100)
+                    var playlistId = ""
+                    for (p in plist) {
+                        if (key.param == p[1]) {
+                            playlistId = p[0].orEmpty()
+                            break
                         }
                     }
-
-                    "playlist_id" -> {
-                        songs = library.muse.songsInPlaylist(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.playlistSongCount(key.param)
-                    }
-
-                    "playlist_id_search" -> {
-                        songs = library.muse.searchSongsInPlaylist(key.param, key.searchQuery, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSearchSongsInPlaylist(key.param, key.searchQuery)
+                    if (playlistId.isNotEmpty()) {
+                        rawSongs = library.muse.songsInPlaylist(playlistId, offset, fetchLimit, signal)
+                    } else {
+                        rawSongs = ArrayList()
+                        resolvedTotal = 0
                     }
                 }
+                "playlist_id" -> rawSongs = library.muse.songsInPlaylist(key.param, offset, fetchLimit, signal)
+                "playlist_id_search" -> rawSongs = library.muse.searchSongsInPlaylist(key.param, key.searchQuery, offset, fetchLimit, signal)
             }
-            if (total < 0) total = 0
-            synchronized(browseCountCache) { browseCountCache[countKey] = total }
-            return BrowsePageResult(songs.orEmpty(), total)
+        } else {
+            resolvedTotal = 0
+        }
+        val list = rawSongs.orEmpty()
+        val hasMore = needProbeMore && list.size > key.pageSize
+        val pageSongs = if (list.size > key.pageSize) list.subList(0, key.pageSize).toList() else list.toList()
+        val countKey = browseCountKey(key)
+        return when {
+            resolvedTotal >= 0 -> {
+                synchronized(browseCountCache) { browseCountCache[countKey] = resolvedTotal }
+                BrowseSongsFetch(pageSongs, resolvedTotal, true)
+            }
+            !hasMore -> {
+                val exact = offset + pageSongs.size
+                synchronized(browseCountCache) { browseCountCache[countKey] = exact }
+                BrowseSongsFetch(pageSongs, exact, true)
+            }
+            else -> {
+                // 先按「至少还有下一页」渲染首屏，后台补算精确 COUNT 后刷新页码。
+                BrowseSongsFetch(pageSongs, offset + key.pageSize + 1, false)
+            }
+        }
+    }
+
+    private fun queryBrowseCount(key: BrowseCacheKey, signal: android.os.CancellationSignal?): Int {
+        if (!library.muse.isAvailable()) return 0
+        return when (key.mode) {
+            "hot", "guess" -> library.muse.songCount()
+            "rank" -> library.muse.rankSongCount(key.param, signal)
+            "language" -> library.muse.countByLanguage(key.param, signal)
+            "wordcount" -> library.muse.countByWordCount(parseIntSafe(key.param, 0), signal)
+            "singer" -> library.muse.countSongsBySingerName(key.param)
+            "singer_id" -> library.muse.countSongsBySinger(key.param, signal)
+            "singer_id_search" -> library.muse.countSearchSongsBySinger(key.param, key.searchQuery, signal)
+            "search" -> library.muse.searchSongCount(key.param, key.language, signal)
+            "playlist" -> {
+                val plist = library.muse.playlists(0, 100)
+                val playlistId = plist.firstOrNull { key.param == it[1] }?.get(0).orEmpty()
+                if (playlistId.isNotEmpty()) library.muse.playlistSongCount(playlistId, signal) else 0
+            }
+            "playlist_id" -> library.muse.playlistSongCount(key.param, signal)
+            "playlist_id_search" -> library.muse.countSearchSongsInPlaylist(key.param, key.searchQuery, signal)
+            else -> 0
+        }
     }
 
     private fun applyBrowsePage(key: BrowseCacheKey, result: BrowsePageResult, requestVersion: Int) {
@@ -10296,14 +10685,14 @@ class MainActivity : AppCompatActivity() {
         updatePageInfo()
     }
 
-    private fun prefetchBrowseNeighbors(key: BrowseCacheKey, total: Int) {
+    private fun prefetchBrowseNeighbors(key: BrowseCacheKey, total: Int, requestVersion: Int = browseRequestVersion) {
         val totalPages = (total + key.pageSize - 1) / key.pageSize
-        listOf(key.page - 1, key.page + 1)
+        listOf(key.page + 1, key.page - 1)
             .filter { it in 0 until totalPages }
             .forEach { page ->
                 val neighbor = key.copy(page = page)
                 val cached = synchronized(browsePageCache) { browsePageCache.containsKey(neighbor) }
-                if (!cached) requestBrowsePage(neighbor, browseRequestVersion, false)
+                if (!cached) requestBrowsePage(neighbor, requestVersion, false)
             }
     }
 
@@ -10311,11 +10700,15 @@ class MainActivity : AppCompatActivity() {
         catalogRefreshPending = false
         synchronized(browsePageCache) { browsePageCache.clear() }
         synchronized(browseCountCache) { browseCountCache.clear() }
+        synchronized(quickSearchCache) { quickSearchCache.clear() }
+        synchronized(singerPageCache) { singerPageCache.clear() }
+        synchronized(categoryPageCache) { categoryPageCache.clear() }
+        cachedLocalCatalog = null
         busy(false, "曲库加载完成")
         when {
             browseMode == "singer_list" -> loadSingerList(browseParam)
             browseMode == "category_list" -> loadCategoryPlaylistPage(activeSearchQuery)
-            browseMode == "tag_group" -> loadTagGroupPage(browseParam.orEmpty())
+            browseMode == "tag_group" -> loadTagGroupPage(browseParam.orEmpty(), resetPage = false)
             browseMode == "keyword_playlist" -> showKeywordPlaylistPage(browseParam.orEmpty())
             browseMode == "quick" -> loadQuickSearchPage(activeSearchQuery)
             currentTabIndex == 3 -> loadWordCounts()
@@ -10369,6 +10762,12 @@ class MainActivity : AppCompatActivity() {
             "rank" -> 6
             else -> 0
         }
+        // 列表已有实际高度时直接预算出均分行高，避免新页先用 0 渲染一遍紧接着再 post 一次全量 notifyDataSetChanged。
+        val precomputedRowHeight = if (rowsPerPage > 0 && list.height > 0) {
+            (list.height / rowsPerPage).coerceIn(dp(52), dp(160))
+        } else {
+            0
+        }
         val listAdapter = existing ?: SongListAdapter(
             this,
             visibleSongs,
@@ -10387,15 +10786,15 @@ class MainActivity : AppCompatActivity() {
                 },
                 onPauseResume = { song -> toggleDownloadPause(song) },
             ),
-            initialRowHeightPx = 0,
+            initialRowHeightPx = precomputedRowHeight,
             rowsPerPage = rowsPerPage,
         ).also {
             modernSongAdapter = it
             list.adapter = it
         }
         if (existing != null) listAdapter.notifyDataSetChanged()
-        // 布局完成后按实际可视高度拉满各行, 消除投影/高分屏底部空白。
-        if (rowsPerPage > 0) {
+        // 仅当首次尚未测量出高度时在布局完成后补一次 fitRowHeight。
+        if (rowsPerPage > 0 && precomputedRowHeight == 0) {
             list.post { if (list.adapter === listAdapter) listAdapter.fitRowHeight(list.height) }
         }
 
@@ -10427,12 +10826,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun songRowState(song: Song): SongRowState {
-        val task = downloads.lastOrNull { stableId(it.song) == stableId(song) }
+        val id = stableId(song)
+        val task = downloads.lastOrNull { stableId(it.song) == id }
         val taskState = task?.state.orEmpty()
         return SongRowState(
             current = currentSong?.equals(song) == true,
             queued = orderQueue!!.contains(song),
-            local = hasPlayableLocalFile(song),
+            local = isFastLocalFilePresent(song),
             downloading = isDownloading(song),
             failed = taskState.startsWith("失败"),
             paused = taskState.contains("暂停") || taskState.contains("中断"),
@@ -10504,6 +10904,8 @@ class MainActivity : AppCompatActivity() {
                 !runCatching { file.delete() }.getOrDefault(false)
             }
             if (failed.isEmpty()) {
+                files.forEach { SongFileValidator.forget(it) }
+                unmarkLocalSong(song, *files.toTypedArray())
                 song.path = null
                 runCatching { stateDatabase.removeDownload(song) }
                 main.post {
@@ -10549,7 +10951,7 @@ class MainActivity : AppCompatActivity() {
             "singer_list" -> loadSingerList(browseParam, activeSearchQuery)
             "local" -> loadLocalCatalogPage()
             "category_list" -> loadCategoryPlaylistPage(activeSearchQuery)
-            "tag_group" -> loadTagGroupPage(browseParam.orEmpty())
+            "tag_group" -> loadTagGroupPage(browseParam.orEmpty(), resetPage = false)
             "keyword_playlist" -> showKeywordPlaylistPage(browseParam.orEmpty())
             "quick" -> loadQuickSearchPage(activeSearchQuery)
             else -> loadBrowsePage()
@@ -10668,7 +11070,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isSongReadyForQueue(song: Song): Boolean =
-        hasPlayableLocalFile(song) || SongOkDownloadManager.isDownloaded(song)
+        hasPlayableLocalFile(song) || isFastLocalFilePresent(song)
 
     private fun addReadySongToQueue(song: Song) {
         if (orderQueue!!.contains(song)) return
@@ -10775,8 +11177,8 @@ class MainActivity : AppCompatActivity() {
             player?.isPlaying == true -> "playing"
             else -> "queued"
         }
-        val queueSnapshot = orderQueue.orEmpty().take(200).map { Song.fromJson(it.toJson()) }
-        val historySnapshot = sangHistory.take(200).map { Song.fromJson(it.toJson()) }
+        val queueSnapshot = snapshotOrderQueue().take(200).map { it.shallowCopy() }
+        val historySnapshot = sangHistory.take(200).map { it.shallowCopy() }
         val currentId = currentSong?.let(::stableId)
         val currentSnapshot = currentId?.let { id ->
             queueSnapshot.firstOrNull { stableId(it) == id }
@@ -10872,7 +11274,8 @@ class MainActivity : AppCompatActivity() {
             grantResults[0] == PackageManager.PERMISSION_GRANTED
         ) {
             micActivator.start()
-            Log.i(TAG, "麦克风权限已授予, 麦克风输入激活")
+            registerMicInputWatcher()
+            Log.i(TAG, "麦克风权限已授予, 麦克风输入激活并启动热插拔监听")
         } else if (requestCode == REQUEST_MIC_PERMISSION) {
             Log.w(TAG, "麦克风权限被拒绝: 部分设备将无麦克风演唱声音输出")
         }
@@ -11006,11 +11409,11 @@ class MainActivity : AppCompatActivity() {
         val savedCategory = currentCategories.getOrNull(currentCategoryIndex)
         val restorePage: () -> Unit = when (savedMode) {
             "singer_list" -> ({
-                loadSingers()
-                browsePage = savedPage
-                savedCategory?.let { browseParam = it }
-                activeSearchQuery = savedQuery
-                loadSingerList(savedCategory ?: "全部", savedQuery)
+                loadSingers(
+                    initialCategory = savedCategory ?: "全部",
+                    initialQuery = savedQuery,
+                    initialPage = savedPage,
+                )
             })
             "category_list" -> ({
                 searchScope = "playlist"
@@ -11094,7 +11497,9 @@ class MainActivity : AppCompatActivity() {
         fun visit(view: View): View? {
             if (view.visibility != View.VISIBLE || !view.isShown || !view.isEnabled) return null
             if (view.isFocusable) {
-                val resourceName = if (view.id != View.NO_ID) {
+                // 仅对静态资源 ID（高字节非 0）查资源名，跳过 View.generateViewId() 动态 ID，
+                // 避免在 Dalvik 上每帧抛出大量 Resources.NotFoundException。
+                val resourceName = if (bookmark.resourceName != null && view.id != View.NO_ID && (view.id ushr 24) != 0) {
                     runCatching { resources.getResourceName(view.id) }.getOrNull()
                 } else null
                 if (bookmark.resourceName != null && resourceName == bookmark.resourceName) return view

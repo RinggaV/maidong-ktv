@@ -2,6 +2,7 @@ package com.local.ktv
 
 import android.content.Context
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
@@ -9,7 +10,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Small, dependency-free HTTP server for the mobile song-request web app.
@@ -37,7 +43,9 @@ class LocalRemoteServer(private val context: Context) {
             ApiResponse(404, "{\"ok\":false,\"code\":\"NOT_FOUND\",\"error\":\"接口不存在\"}")
     }
 
-    private var pool = Executors.newCachedThreadPool()
+    private var pool: ExecutorService = createWorkerPool()
+    private var acceptThread: Thread? = null
+    private val assetCache = ConcurrentHashMap<String, ApiResponse>()
     @Volatile private var running = false
     @Volatile private var boundAddress: String? = null
     @Volatile private var boundPort = -1
@@ -45,6 +53,14 @@ class LocalRemoteServer(private val context: Context) {
     @Volatile private var lastActivityAtMs = 0L
     private var server: ServerSocket? = null
     private var callback: Callback? = null
+
+    private fun createWorkerPool(): ExecutorService = ThreadPoolExecutor(
+        2,
+        6,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(32),
+    ).apply { allowCoreThreadTimeOut(true) }
 
     @Synchronized
     fun start(address: String?, callback: Callback): Boolean {
@@ -55,7 +71,7 @@ class LocalRemoteServer(private val context: Context) {
             lastError = "请先连接 Wi-Fi 或有线局域网"
             return false
         }
-        if (pool.isShutdown) pool = Executors.newCachedThreadPool()
+        if (pool.isShutdown) pool = createWorkerPool()
         var candidate: ServerSocket? = null
         for (port in 8765..8775) {
             try {
@@ -73,18 +89,22 @@ class LocalRemoteServer(private val context: Context) {
         boundAddress = address
         lastError = null
         running = true
-        pool.execute {
+        acceptThread = Thread({
             try {
                 while (running) {
                     val socket = server?.accept() ?: break
-                    pool.execute { handle(socket) }
+                    try {
+                        pool.execute { handle(socket) }
+                    } catch (_: Exception) {
+                        runCatching { socket.close() }
+                    }
                 }
             } catch (e: Exception) {
                 if (running) lastError = e.message ?: "本地服务异常"
             } finally {
                 running = false
             }
-        }
+        }, "local-remote-accept").also { it.isDaemon = true; it.start() }
         return true
     }
 
@@ -95,6 +115,8 @@ class LocalRemoteServer(private val context: Context) {
         server = null
         boundPort = -1
         boundAddress = null
+        acceptThread?.interrupt()
+        acceptThread = null
         pool.shutdownNow()
     }
 
@@ -166,18 +188,28 @@ class LocalRemoteServer(private val context: Context) {
         }
     }
 
-    private fun asset(name: String, type: String): ApiResponse = try {
-        val text = context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
-        ApiResponse(200, text, type)
-    } catch (_: Exception) {
-        ApiResponse(404, error("ASSET_NOT_FOUND", "页面资源缺失"))
+    private fun asset(name: String, type: String): ApiResponse {
+        assetCache[name]?.let { return it }
+        return try {
+            val bytes = context.assets.open(name).use { it.readBytes() }
+            val cached = ApiResponse(200, contentType = type, bytes = bytes)
+            assetCache[name] = cached
+            cached
+        } catch (_: Exception) {
+            ApiResponse(404, error("ASSET_NOT_FOUND", "页面资源缺失"))
+        }
     }
 
-    private fun logoAsset(): ApiResponse = try {
-        val bytes = context.resources.openRawResource(R.drawable.ktv_logo).use { it.readBytes() }
-        ApiResponse(200, contentType = "image/png", bytes = bytes)
-    } catch (_: Exception) {
-        ApiResponse(404, error("ASSET_NOT_FOUND", "Logo 资源缺失"))
+    private fun logoAsset(): ApiResponse {
+        assetCache["__logo__"]?.let { return it }
+        return try {
+            val bytes = context.resources.openRawResource(R.drawable.ktv_logo).use { it.readBytes() }
+            val cached = ApiResponse(200, contentType = "image/png", bytes = bytes)
+            assetCache["__logo__"] = cached
+            cached
+        } catch (_: Exception) {
+            ApiResponse(404, error("ASSET_NOT_FOUND", "Logo 资源缺失"))
+        }
     }
 
     private fun validHost(host: String?): Boolean {
@@ -198,21 +230,23 @@ class LocalRemoteServer(private val context: Context) {
     }
 
     private fun readLine(input: BufferedInputStream): String? {
-        val bytes = ArrayList<Byte>()
-        while (bytes.size < 8192) {
+        val out = ByteArrayOutputStream(128)
+        while (out.size() < 8192) {
             val b = input.read()
-            if (b < 0) return if (bytes.isEmpty()) null else bytes.toByteArray().toString(Charsets.UTF_8)
+            if (b < 0) return if (out.size() == 0) null else String(out.toByteArray(), Charsets.UTF_8)
             if (b == '\n'.code) break
-            if (b != '\r'.code) bytes.add(b.toByte())
+            if (b != '\r'.code) out.write(b)
         }
-        return bytes.toByteArray().toString(Charsets.UTF_8)
+        return String(out.toByteArray(), Charsets.UTF_8)
     }
 
     private fun parseQuery(query: String): Map<String, String> = buildMap {
         if (query.isBlank()) return@buildMap
         query.split('&').forEach { part ->
-            val key = URLDecoder.decode(part.substringBefore('='), "UTF-8")
-            val value = URLDecoder.decode(part.substringAfter('=', ""), "UTF-8")
+            val rawKey = part.substringBefore('=')
+            val rawValue = part.substringAfter('=', "")
+            val key = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+            val value = runCatching { URLDecoder.decode(rawValue, "UTF-8") }.getOrDefault(rawValue)
             put(key, value)
         }
     }
@@ -235,15 +269,22 @@ class LocalRemoteServer(private val context: Context) {
     }
 
     companion object {
-        fun isPrivateIpv4(value: String?): Boolean = runCatching {
-            val address = InetAddress.getByName(value)
-            address is Inet4Address && isPrivateAddress(address)
-        }.getOrDefault(false)
-
-        private fun isPrivateAddress(address: InetAddress): Boolean {
-            if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
-            val b = address.address
-            return b.size == 4 && (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64
+        fun isPrivateIpv4(value: String?): Boolean {
+            val text = value?.trim().orEmpty()
+            if (text.isEmpty()) return false
+            // 仅解析纯 IPv4 字面量，避免误触发阻塞式 DNS 查询。
+            val parts = text.split('.')
+            if (parts.size != 4) return false
+            val b0 = parts[0].toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            val b1 = parts[1].toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            val b2 = parts[2].toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            val b3 = parts[3].toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            return b0 == 127 ||
+                b0 == 10 ||
+                (b0 == 172 && b1 in 16..31) ||
+                (b0 == 192 && b1 == 168) ||
+                (b0 == 169 && b1 == 254) ||
+                (b0 == 100 && (b1 and 0xc0) == 64)
         }
 
         private fun error(code: String, message: String): String =

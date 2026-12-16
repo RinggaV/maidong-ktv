@@ -57,11 +57,15 @@ object SongApiClient {
             Log.w(TAG, "Synchronous request on main thread; using DB fallback only")
             return fetchFromDb(musicno)
         }
-        val bridge = bridge ?: return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        val bridge = bridge ?: return resolveNatively(musicno, resolution, h265)?.also {
+            Eac19WindowGuard.noteUrlOk()
+        } ?: fetchFromDb(musicno)
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。
         // （极米 H1S 实测：每次都等满 15 秒，远程日志里每首歌前都有一条「15s 未就绪」。）
         if (bridge.isUnavailable()) {
-            return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+            return resolveNatively(musicno, resolution, h265)?.also {
+                Eac19WindowGuard.noteUrlOk()
+            } ?: fetchFromDb(musicno)
         }
         // 等待 JS 桥"当前"真正就绪。首次冷启动时隐藏 WebView 的初始化在低性能设备
         // (极米投影等)上可能超过 3 秒；桥热更新重载期间 isReady() 也会短暂为 false。
@@ -79,7 +83,9 @@ object SongApiClient {
             // 并把"不可用"记成持久状态（只上报一次），后续点歌不再等这 15 秒。
             Log.w(TAG, "Bridge not ready after wait, native resolver")
             bridge.markUnavailable("15s 未就绪")
-            return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+            return resolveNatively(musicno, resolution, h265)?.also {
+                Eac19WindowGuard.noteUrlOk()
+            } ?: fetchFromDb(musicno)
         }
         val result = AtomicReference<String?>()
         val latch = CountDownLatch(1)
@@ -109,22 +115,11 @@ object SongApiClient {
             .onFailure { Log.w(TAG, "native resolver failed", it) }
             .getOrNull()
 
-    /** DB cloud_url fallback —— 广告过滤已移除, 直接返回库内地址。 */
-    private fun fetchFromDb(musicno: String): String? {        try {
-            val db = MuseDatabase()
-            if (db.open()) {
-                val url = db.getCloudUrl(musicno)
-                db.close()
-                if (url != null) {
-                    return url
-                }
-            }
-        } catch (_: Exception) {}
-        return null
-    }
+    /** DB cloud_url fallback：官方 muse.db 无 cloud_url 列，直接返回 null，避免无谓打开 1GB SQLite。 */
+    private fun fetchFromDb(musicno: String): String? = null
 
     /**
-     * 重置歌曲源会话（清 JS 侧 token / API 实例）。
+     * 重置歌曲源会话（清 JS 侧 token / API 实例 + 原生兜底 token 缓存）。
      *
      * 注意：这里原来是**空实现**，导致断网重连后仍复用旧 token —— 现象是
      * 「日志提示歌曲源获取成功（地址拿到了），但实际下载失败/403」。
@@ -132,12 +127,14 @@ object SongApiClient {
     @JvmStatic
     fun clearTokenCache() {
         bridge?.resetApiSession()
+        SongUrlResolver.clearTokenCache()
     }
 
     /** 语义更明确的别名：断网恢复后重建歌曲源会话。 */
     @JvmStatic
     fun resetSourceSession() {
         bridge?.resetApiSession()
+        SongUrlResolver.clearTokenCache()
     }
 
     /** 最近一次取址命中的源：优先 JS 上报，其次原生兜底记录（供远程日志的「请求源=」）。 */

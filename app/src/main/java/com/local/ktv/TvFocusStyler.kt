@@ -56,7 +56,7 @@ object TvFocusStyler {
         view.isFocusable = true
         view.isFocusableInTouchMode = false
         if (!force && view.background?.isStateful == true) return
-        if (!installed.add(view) && !force) return
+        if (!installed.add(view)) return
         val normal = view.background ?: ColorDrawable(Color.TRANSPARENT)
         val normalShape = normal as? GradientDrawable
         val normalCornerRadius = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -83,12 +83,13 @@ object TvFocusStyler {
                 setStroke((view.resources.displayMetrics.density + 0.5f).toInt(), Color.argb(150, 255, 255, 255))
             }
 
+        val focusDrawable = focusFill()
         view.background = StateListDrawable().apply {
             // Focus must never retain the normal drawable. Platform Buttons and a
             // few legacy OTT assets use rectangular grey insets which remain visible
             // around a rounded overlay and make the focus target look oversized.
-            addState(intArrayOf(android.R.attr.state_focused), focusFill())
-            addState(intArrayOf(android.R.attr.state_pressed), focusFill())
+            addState(intArrayOf(android.R.attr.state_focused), focusDrawable)
+            addState(intArrayOf(android.R.attr.state_pressed), focusDrawable)
             addState(intArrayOf(), normal)
         }
     }

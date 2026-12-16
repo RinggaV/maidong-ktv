@@ -12,9 +12,8 @@ import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Singer-image loader following the original app's Glide behavior: recycled-view protection,
@@ -22,36 +21,61 @@ import java.util.concurrent.Executors
  */
 object SingerAvatarLoader {
     private const val MAX_DOWNLOAD_BYTES = 8L * 1024L * 1024L
-    private val executor = Executors.newFixedThreadPool(4)
+    private const val MAX_DISK_CACHE_BYTES = 24L * 1024L * 1024L
+    private const val DISK_TRIM_INTERVAL = 64
+    private val executor = Executors.newFixedThreadPool(3)
     private val main = Handler(Looper.getMainLooper())
-    private val memory = object : LruCache<String, Bitmap>(32 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    // 按可用堆内存的 1/12 动态分配（4MB~16MB），避免低内存老设备（64MB/96MB 堆）OOM 或频繁 GC。
+    private val memoryCacheKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 12L)
+        .coerceIn(4L * 1024L, 16L * 1024L).toInt()
+    private val memory = object : LruCache<String, Bitmap>(memoryCacheKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
-    private val waiting = ConcurrentHashMap<String, CopyOnWriteArrayList<WeakReference<ImageView>>>()
+    private val waitLock = Any()
+    private val waiting = HashMap<String, MutableList<WeakReference<ImageView>>>()
+    private val diskWrites = AtomicInteger(0)
+    @Volatile private var avatarCacheDir: File? = null
 
     fun load(view: ImageView, imageUrl: String?, placeholder: Int) {
         val key = imageUrl.orEmpty()
         view.tag = key
-        view.setImageResource(placeholder)
-        if (key.isEmpty()) return
+        if (key.isEmpty()) {
+            view.setImageResource(placeholder)
+            return
+        }
+        // 命中内存缓存直接贴图，避免先刷占位图造成闪烁与多余重绘。
         memory.get(key)?.let { bitmap ->
             view.setImageBitmap(bitmap)
             return
         }
+        view.setImageResource(placeholder)
 
-        // ConcurrentHashMap.computeIfAbsent 是 API 24+；putIfAbsent 自 API 1 起可用，语义等价。
-        val created = CopyOnWriteArrayList<WeakReference<ImageView>>()
-        val waiters = waiting.putIfAbsent(key, created) ?: created
-        waiters += WeakReference(view)
-        if (waiters.size > 1) return
-        val cacheDir = File(view.context.applicationContext.cacheDir, "singer_avatars").apply { mkdirs() }
+        val shouldFetch: Boolean
+        synchronized(waitLock) {
+            val existing = waiting[key]
+            if (existing != null) {
+                existing.add(WeakReference(view))
+                shouldFetch = false
+            } else {
+                waiting[key] = arrayListOf(WeakReference(view))
+                shouldFetch = true
+            }
+        }
+        if (!shouldFetch) return
+        val appContext = view.context.applicationContext
         executor.execute {
+            val cacheDir = avatarCacheDir ?: File(appContext.cacheDir, "singer_avatars").also {
+                it.mkdirs()
+                avatarCacheDir = it
+            }
             val bitmap = runCatching { decode(key, cacheDir) }.getOrNull()
             if (bitmap != null) memory.put(key, bitmap)
-            val targets = waiting.remove(key).orEmpty()
-            main.post {
-                if (bitmap != null) targets.forEach { reference ->
-                    reference.get()?.takeIf { it.tag == key }?.setImageBitmap(bitmap)
+            val targets = synchronized(waitLock) { waiting.remove(key) }.orEmpty()
+            if (bitmap != null && targets.isNotEmpty()) {
+                main.post {
+                    targets.forEach { reference ->
+                        reference.get()?.takeIf { it.tag == key }?.setImageBitmap(bitmap)
+                    }
                 }
             }
         }
@@ -64,7 +88,7 @@ object SingerAvatarLoader {
             decodeSampled(cacheFile)?.let { return it }
             cacheFile.delete()
         }
-        val temporary = File(cacheDir, cacheFile.name + ".tmp")
+        val temporary = File(cacheDir, "${cacheFile.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
         val connection = URL(value).openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 4_000
@@ -72,7 +96,8 @@ object SingerAvatarLoader {
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", "MaidongKTV/${BuildConfig.VERSION_NAME}")
             require(connection.responseCode in 200..299)
-            require(connection.contentLengthCompat() <= 0 || connection.contentLengthCompat() <= MAX_DOWNLOAD_BYTES)
+            val declared = connection.contentLengthCompat()
+            require(declared <= 0 || declared <= MAX_DOWNLOAD_BYTES)
             var total = 0L
             connection.inputStream.buffered().use { input ->
                 FileOutputStream(temporary).buffered().use { output ->
@@ -90,10 +115,26 @@ object SingerAvatarLoader {
                 temporary.copyTo(cacheFile, overwrite = true)
                 temporary.delete()
             }
+            if (diskWrites.incrementAndGet() % DISK_TRIM_INTERVAL == 0) {
+                runCatching { trimDiskCache(cacheDir) }
+            }
             return decodeSampled(cacheFile)
         } finally {
             connection.disconnect()
             temporary.delete()
+        }
+    }
+
+    private fun trimDiskCache(cacheDir: File) {
+        val files = cacheDir.listFiles { file -> file.isFile && file.name.endsWith(".img") } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_DISK_CACHE_BYTES) return
+        val target = (MAX_DISK_CACHE_BYTES * 3) / 4
+        files.sortBy { it.lastModified() }
+        for (file in files) {
+            if (total <= target) break
+            val len = file.length()
+            if (file.delete()) total -= len
         }
     }
 

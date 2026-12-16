@@ -140,7 +140,6 @@ object MuseDbSync {
                 onProgress(0, "空间紧张，先移除旧曲库再安装新曲库")
                 if (target.exists() && !target.delete()) error("无法移除旧曲库（可能仍被占用）")
             }
-
             if (plan.useCompressedFile) {
                 onProgress(0, "正在下载曲库 0%")
                 downloadToFile(connection, gzFile) { pct ->
@@ -267,6 +266,10 @@ object MuseDbSync {
      * @param keepBackup true=旧库改名为 `.backup` 暂留，新库就位后再删（可回退）
      */
     private fun install(tmpDb: File, keepBackup: Boolean) {
+        // 清理残留 SQLite 日志文件，防止新库被旧 journal/WAL 回放导致损坏。
+        listOf("-journal", "-wal", "-shm").forEach { suffix ->
+            runCatching { File(target.parentFile, "${target.name}$suffix").delete() }
+        }
         val backup = File(target.parentFile, "${target.name}.backup")
         if (keepBackup && target.exists()) {
             backup.delete()
@@ -334,9 +337,16 @@ object MuseDbSync {
                 return null
             }
             conn.inputStream.use { it.readBytes() }
-            conn.getHeaderField("Set-Cookie")
-                ?.substringBefore(';')
-                ?.takeIf { it.startsWith("muse-portal-connector=") }
+            // 遍历全部 Set-Cookie 头（服务端/网关可能返回多条，getHeaderField 只取其中一条）。
+            val cookies = conn.headerFields.entries
+                .filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+                .flatMap { it.value.orEmpty() }
+            cookies.asSequence()
+                .map { it.substringBefore(';').trim() }
+                .firstOrNull { it.startsWith("muse-portal-connector=") }
+                ?: conn.getHeaderField("Set-Cookie")
+                    ?.substringBefore(';')
+                    ?.takeIf { it.startsWith("muse-portal-connector=") }
         } catch (error: Throwable) {
             Log.w(TAG, "login failed: ${error.message}")
             // 老设备上最常见的就是证书链校验失败（SSLHandshakeException），必须上报。

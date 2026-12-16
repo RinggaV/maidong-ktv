@@ -209,7 +209,7 @@ jobs:
             -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
             -Dorg.gradle.vfs.watch=false \
             -Pkotlin.compiler.execution.strategy=in-process \
-            "$TASK" $EXTRA
+            testDebugUnitTest "$TASK" $EXTRA
           shopt -s nullglob
           SRC=()
           if [ "$BUILD_TYPE" = "debug" ]; then

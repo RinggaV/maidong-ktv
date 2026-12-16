@@ -3,8 +3,9 @@ const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
   page: 1, query: "", searchMode: "song", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
-  visible: true, connected: false, eqEnabled: false,
-  equalizer: null, searchAbort: null, searchKey: ""
+  visible: true, connected: null, refreshing: false, eqEnabled: false,
+  equalizer: null, searchAbort: null, prefetchTimer: 0, prefetchAbort: null,
+  searchKey: "", toastTimer: 0
 };
 
 function escapeHtml(value) {
@@ -14,6 +15,7 @@ function escapeHtml(value) {
 }
 
 function setConnected(connected) {
+  if (uiState.connected === connected) return;
   uiState.connected = connected;
   $("#offline").classList.toggle("hidden", connected);
   $("#connection").innerHTML = connected
@@ -37,7 +39,8 @@ function toast(text) {
   const element = $("#toast");
   element.textContent = text;
   element.classList.add("show");
-  window.setTimeout(() => element.classList.remove("show"), 1600);
+  if (uiState.toastTimer) window.clearTimeout(uiState.toastTimer);
+  uiState.toastTimer = window.setTimeout(() => element.classList.remove("show"), 1600);
 }
 
 function songRow(song, queue = false, current = false, index = 0, ranking = false) {
@@ -61,6 +64,8 @@ function openPage(name) {
 }
 
 async function refresh() {
+  if (uiState.refreshing) return;
+  uiState.refreshing = true;
   try {
     const data = await api("/api/v1/state");
     const current = data.current || {};
@@ -73,9 +78,12 @@ async function refresh() {
     $("#playButton span:last-child").textContent = data.playing ? "暂停" : "继续";
     $("#playButton").dataset.action = data.playing ? "pause" : "resume";
     $("#playButton .control-icon").textContent = data.playing ? "Ⅱ" : "▶";
-    $("#musicVolume").value = data.musicVolume ?? 85;
+    const musicVol = $("#musicVolume");
+    if (musicVol && document.activeElement !== musicVol) {
+      musicVol.value = data.musicVolume ?? 85;
+      $("#musicValue").textContent = data.musicVolume ?? 85;
+    }
     $("#micVolume").value = data.micVolume ?? 70;
-    $("#musicValue").textContent = data.musicVolume ?? 85;
     // 麦克风音量由功放/混音器硬件调节(滑杆已禁用), 仅保留显示值。
     const micHw = $("#micValue");
     if (micHw) micHw.textContent = data.micVolume ?? 70;
@@ -87,6 +95,8 @@ async function refresh() {
     if (!$("#eqBody")?.classList.contains("hidden")) renderEqualizer(data.equalizer);
   } catch (_) {
     setConnected(false);
+  } finally {
+    uiState.refreshing = false;
   }
 }
 
@@ -124,10 +134,12 @@ function renderEqualizer(eq) {
   } else if (container) {
     bands.forEach((band, index) => {
       const input = $("#eqBand" + index);
-      // 正在拖动的那根滑杆不要被轮询覆盖。
-      if (input && document.activeElement !== input) input.value = band.level;
-      const value = $("#eqValue" + index);
-      if (value) value.textContent = Number(band.level).toFixed(1);
+      // 正在拖动的那根滑杆及其数值不要被轮询覆盖。
+      if (input && document.activeElement !== input) {
+        input.value = band.level;
+        const value = $("#eqValue" + index);
+        if (value) value.textContent = Number(band.level).toFixed(1);
+      }
     });
   }
   const presets = Array.isArray(eq.presets) ? eq.presets : [];
@@ -202,7 +214,23 @@ async function updateAudio(values) {
   } catch (error) { toast(error.message); }
 }
 
+function cancelPendingSearch() {
+  if (uiState.prefetchTimer) {
+    window.clearTimeout(uiState.prefetchTimer);
+    uiState.prefetchTimer = 0;
+  }
+  if (uiState.prefetchAbort) {
+    uiState.prefetchAbort.abort();
+    uiState.prefetchAbort = null;
+  }
+  if (uiState.searchAbort) {
+    uiState.searchAbort.abort();
+    uiState.searchAbort = null;
+  }
+}
+
 async function search(reset = true) {
+  if (!reset && uiState.busy) return;
   if (reset) {
     const nextQuery = $("#query").value.trim();
     if (!nextQuery) {
@@ -216,6 +244,7 @@ async function search(reset = true) {
       $("#searchResultBlock").scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
+    cancelPendingSearch();
     uiState.page = 1;
     uiState.query = nextQuery;
     uiState.searchKey = key;
@@ -224,31 +253,40 @@ async function search(reset = true) {
     $("#resultTitle").textContent = uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
     $("#resultSummary").textContent = `正在搜索“${uiState.query}”`;
     $("#more").classList.add("hidden");
-    if (uiState.searchAbort) uiState.searchAbort.abort();
     uiState.searchAbort = new AbortController();
   }
-  const signal = uiState.searchAbort ? uiState.searchAbort.signal : undefined;
+  const abort = uiState.searchAbort;
+  const signal = abort ? abort.signal : undefined;
   const requestedPage = uiState.page;
+  const requestedQuery = uiState.query;
+  const requestedMode = uiState.searchMode;
+  const requestedKey = uiState.searchKey;
   uiState.busy = true;
   try {
-    const data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
+    const data = await api(`/api/v1/songs?q=${encodeURIComponent(requestedQuery)}&type=${requestedMode}&page=${requestedPage}&pageSize=20`, { signal });
+    if (requestedKey !== uiState.searchKey) return;
     const rows = (data.songs || []).map((song, index) => songRow(song, false, false, (requestedPage - 1) * 20 + index)).join("");
     if (rows) $("#results").insertAdjacentHTML("beforeend", rows);
     else if (reset) $("#results").innerHTML = '<div class="empty">没有找到相关歌曲<br><small>请更换关键词后重试</small></div>';
-    $("#resultSummary").textContent = `“${uiState.query}”${data.hasMore ? "，还有更多" : ""}`;
+    $("#resultSummary").textContent = `“${requestedQuery}”${data.hasMore ? "，还有更多" : ""}`;
     $("#more").classList.toggle("hidden", !data.hasMore);
     uiState.page = requestedPage + 1;
-    // 预热下一页: 设备端会把它缓存下来, 用户点「更多」时基本瞬时。
+    // 预热下一页: 绑定当前搜索 key 与 AbortController，切词/切模式时立即中止。
     if (requestedPage === 1 && data.hasMore) {
-      window.setTimeout(() => {
-        api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=2&pageSize=20`)
+      uiState.prefetchTimer = window.setTimeout(() => {
+        uiState.prefetchTimer = 0;
+        if (uiState.searchKey !== requestedKey || uiState.busy) return;
+        uiState.prefetchAbort = new AbortController();
+        api(`/api/v1/songs?q=${encodeURIComponent(requestedQuery)}&type=${requestedMode}&page=2&pageSize=20`, { signal: uiState.prefetchAbort.signal })
           .catch(() => {});
       }, 500);
     }
   } catch (error) {
     // 被下一次搜索取消属于正常情况, 不弹提示。
     if (error && error.name !== "AbortError") toast(error.message);
-  } finally { uiState.busy = false; }
+  } finally {
+    if (abort === uiState.searchAbort) uiState.busy = false;
+  }
 }
 
 async function loadHot(page) {
@@ -294,6 +332,9 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.action) playerAction(button.dataset.action);
   if (button.dataset.vocal) updateAudio({ vocalMode: button.dataset.vocal });
   if (button.dataset.searchMode) {
+    cancelPendingSearch();
+    uiState.busy = false;
+    uiState.searchKey = "";
     uiState.searchMode = button.dataset.searchMode;
     $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item === button));
     $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌曲名或拼音";
@@ -305,10 +346,12 @@ document.addEventListener("click", async (event) => {
   }
   const row = button.closest(".song");
   if (row && button.classList.contains("order")) {
+    if (button.disabled) return;
+    button.disabled = true;
     try {
       await api("/api/v1/queue", { method: "POST", body: JSON.stringify({ songId: row.dataset.id }) });
-      button.textContent = "已点"; button.disabled = true; toast("已加入歌单"); refresh();
-    } catch (error) { toast(error.message); }
+      button.textContent = "已点"; toast("已加入歌单"); refresh();
+    } catch (error) { button.disabled = false; toast(error.message); }
   }
   if (row && button.classList.contains("top")) {
     try {
@@ -348,4 +391,3 @@ document.addEventListener("visibilitychange", () => { uiState.visible = !documen
 // 搜索进行中暂停状态轮询: 避免与设备端 1GB 曲库查询抢 I/O。
 window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 1000);
 refresh();
-loadHot(1);

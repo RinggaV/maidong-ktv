@@ -99,8 +99,8 @@ object TlsCompat {
             val sslContext = SSLContext.getInstance("TLS")
             sslContext.init(null, arrayOf<TrustManager>(composite), null)
             val raw = sslContext.socketFactory as SSLSocketFactory
-            // API < 20 默认只启用 TLSv1.0；必须显式打开 TLSv1.2，否则现代服务端直接拒握手。
-            val factory = if (android.os.Build.VERSION.SDK_INT < 20) ProtocolEnablingFactory(raw) else raw
+            // API < 21(含 Android 4.4/4.4W)默认只启用 TLSv1.0；必须显式打开 TLSv1.2，否则现代服务端直接拒握手。
+            val factory = if (android.os.Build.VERSION.SDK_INT < 21) ProtocolEnablingFactory(raw) else raw
             // 裸 Socket 通道始终使用它（系统信任 + 内置根证书，二者取并集）。
             patchedFactory = factory
             if (android.os.Build.VERSION.SDK_INT >= 24) {
@@ -126,6 +126,7 @@ object TlsCompat {
         trustedHosts[host]?.let { return it }
         val ok = runCatching {
             val conn = (URL("https://$host/").openConnection() as HttpsURLConnection).apply {
+                patchedFactory?.let { sslSocketFactory = it }
                 connectTimeout = 8000
                 readTimeout = 8000
                 requestMethod = "HEAD"

@@ -145,27 +145,35 @@ object KtvEqualizer {
         true
     }.getOrDefault(false)
 
-    /** 频段中心频率的短标签，规则同 OpenEQ：1kHz 以下直接显示，以上显示 `3.6K` 形式。 */
+    /** 频段中心频率的短标签，规则同 OpenEQ：1kHz 以下直接显示，以上显示 `3.6K` / `14K` 形式。 */
     fun bandLabels(caps: Capabilities): List<String> = caps.frequencies.map { freq ->
-        val text = if (freq < 1000f) {
-            freq.toString()
+        if (freq < 1000f) {
+            freq.toString().dropLastWhile { it == '0' }.dropLastWhile { it == '.' }.ifEmpty { "0" }
         } else {
-            (freq / 1000f).toString() + "K"
+            val khz = (freq / 1000f).toString().dropLastWhile { it == '0' }.dropLastWhile { it == '.' }.ifEmpty { "0" }
+            "${khz}K"
         }
-        text.dropLastWhile { it == '0' }.dropLastWhile { it == '.' }.ifEmpty { "0" }
     }
 
     // ─── 状态读写 ───────────────────────────────────────
 
+    @Synchronized
     fun levelsSnapshot(): FloatArray = levels.copyOf()
 
+    @Synchronized
     fun setEnabled(value: Boolean) {
         enabled = value
-        effects.values.forEach { entry -> runCatching { entry.effect.enabled = value } }
+        effects.values.forEach { entry ->
+            runCatching {
+                entry.effect.enabled = value
+                if (value) applyTo(entry.effect)
+            }
+        }
         Log.i(TAG, "enabled=$value sessions=${effects.size}")
     }
 
     /** 切换全局混音（会话 0）。切换会重建所有效果实例。 */
+    @Synchronized
     fun setGlobalMix(value: Boolean) {
         if (globalMix == value) return
         globalMix = value
@@ -173,17 +181,20 @@ object KtvEqualizer {
         Log.i(TAG, "globalMix=$value")
     }
 
+    @Synchronized
     fun setLevels(newLevels: FloatArray) {
         levels = newLevels.copyOf()
         effects.values.forEach { applyTo(it.effect) }
     }
 
     /** 恢复当前目标频段为全 0（不平坦化）。 */
+    @Synchronized
     fun resetLevels() {
         preset = "标准"
         setLevels(FloatArray(levels.size))
     }
 
+    @Synchronized
     fun applyPreset(name: String) {
         val shape = PRESETS[name] ?: return
         preset = name
@@ -191,6 +202,7 @@ object KtvEqualizer {
     }
 
     /** 用户手动调整了某个频段：预设切换为「自定义」（不改变频段值）。 */
+    @Synchronized
     fun markCustomPreset() {
         preset = CUSTOM_PRESET
         effects.values.forEach { applyTo(it.effect) }
@@ -220,6 +232,7 @@ object KtvEqualizer {
     /**
      * 载入已保存的设置（App 启动时调用一次）。
      */
+    @Synchronized
     fun restore(enabled: Boolean, presetName: String, savedLevels: FloatArray, useGlobalMix: Boolean) {
         globalMix = useGlobalMix
         this.enabled = enabled
@@ -235,6 +248,7 @@ object KtvEqualizer {
      * 预设（非自定义）直接按预设曲线在本机频段上重新生成，避免把「在别的设备上算好的
      * 频段值」硬套到本机；自定义则保留用户保存的原始数值。
      */
+    @Synchronized
     fun alignToDevice(caps: Capabilities) {
         cachedCaps = caps
         ensureLevelsFor(caps.bandCount)
@@ -257,8 +271,13 @@ object KtvEqualizer {
      *
      * @param liveSessions 主播放器 / 内嵌副音轨 / 外挂音轨当前的音频会话 id（无效的传 0）
      */
+    @Synchronized
     fun syncSessions(liveSessions: List<Int>) {
-        val targets: Set<Int> = if (globalMix) {
+        // 均衡器未开启且当前无已挂载会话时直接跳过，避免无意义的 500ms Binder IPC。
+        if (!enabled && effects.isEmpty()) return
+        val targets: Set<Int> = if (!enabled) {
+            emptySet()
+        } else if (globalMix) {
             setOf(GLOBAL_SESSION)
         } else {
             liveSessions.filter { it > 0 }.toSet()
@@ -277,15 +296,14 @@ object KtvEqualizer {
                 Log.i(TAG, "released stale session=$session")
             }
         }
-        targets.forEach { attach(it) }
+        if (enabled) {
+            targets.forEach { attachIfAbsent(it) }
+        }
     }
 
-    private fun attach(session: Int) {
-        val existing = effects[session]
-        if (existing != null) {
-            applyTo(existing.effect)
-            return
-        }
+    private fun attachIfAbsent(session: Int) {
+        // 已挂载的会话参数由 setEnabled/setLevels 变更时主动推送，无需每 500ms 重复下发 Binder IPC。
+        if (effects.containsKey(session)) return
         if (effects.size >= MAX_SESSIONS) {
             Log.w(TAG, "skip session=$session: too many effects")
             return
@@ -302,21 +320,24 @@ object KtvEqualizer {
 
     private fun applyTo(eq: Equalizer) {
         runCatching {
+            val range = runCatching { eq.bandLevelRange }.getOrNull()
+            val minMb = range?.getOrNull(0)?.toInt() ?: -1500
+            val maxMb = range?.getOrNull(1)?.toInt() ?: 1500
             val loopLimit = min(levels.size, eq.numberOfBands.toInt())
             for (index in 0 until loopLimit) {
-                eq.setBandLevel(
-                    index.toShort(),
-                    round(levels[index] * DB_TO_MB).toInt().toShort(),
-                )
+                val mb = round(levels[index] * DB_TO_MB).toInt().coerceIn(minMb, maxMb).toShort()
+                eq.setBandLevel(index.toShort(), mb)
             }
         }.onFailure { Log.w(TAG, "apply levels failed: ${it.message}") }
     }
 
+    @Synchronized
     fun releaseAll() {
         effects.values.forEach { runCatching { it.effect.release() } }
         effects.clear()
     }
 
     /** 已挂载的会话数（供日志/诊断）。 */
+    @Synchronized
     fun attachedSessionCount(): Int = effects.size
 }

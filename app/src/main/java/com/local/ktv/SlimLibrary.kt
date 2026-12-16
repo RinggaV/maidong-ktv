@@ -349,6 +349,10 @@ object SlimLibrary {
 
     /** 安装：旧库改名为 `.backup` 暂留，新库就位后再删，失败可回退。 */
     private fun installFile(tmpDb: File) {
+        // 清理残留 SQLite 日志文件，防止新库被旧 journal/WAL 回放导致损坏。
+        listOf("-journal", "-wal", "-shm").forEach { suffix ->
+            runCatching { File(target.parentFile, "${target.name}$suffix").delete() }
+        }
         val backup = File(target.parentFile, "${target.name}.backup")
         if (target.exists()) {
             backup.delete()

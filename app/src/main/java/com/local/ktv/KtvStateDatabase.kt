@@ -60,6 +60,15 @@ class KtvStateDatabase(context: Context) :
         )
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            // WAL + NORMAL 同步在老旧 eMMC 存储上大幅降低单次事务 fsync 阻塞时间。
+            runCatching { db.enableWriteAheadLogging() }
+            runCatching { db.rawQuery("PRAGMA synchronous=NORMAL", null).use { it.moveToFirst() } }
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
     @Synchronized
@@ -95,7 +104,7 @@ class KtvStateDatabase(context: Context) :
             "position ASC",
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                val song = Song.fromJson(org.json.JSONObject(cursor.getString(0)))
+                val song = runCatching { Song.fromJson(org.json.JSONObject(cursor.getString(0))) }.getOrNull() ?: continue
                 queue += song
                 if (cursor.getInt(1) == 1) {
                     current = song
@@ -113,7 +122,7 @@ class KtvStateDatabase(context: Context) :
             "position ASC",
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                history += Song.fromJson(org.json.JSONObject(cursor.getString(0)))
+                runCatching { Song.fromJson(org.json.JSONObject(cursor.getString(0))) }.getOrNull()?.let { history += it }
             }
         }
         return RestoredState(current, playbackState)
@@ -173,9 +182,10 @@ class KtvStateDatabase(context: Context) :
             "updated_at DESC",
         ).use { cursor ->
             while (cursor.moveToNext()) {
+                val song = runCatching { Song.fromJson(org.json.JSONObject(cursor.getString(0))) }.getOrNull() ?: continue
                 add(
                     DownloadSnapshot(
-                        Song.fromJson(org.json.JSONObject(cursor.getString(0))),
+                        song,
                         cursor.getString(1),
                         cursor.getInt(2),
                         cursor.getString(3),
@@ -206,24 +216,28 @@ class KtvStateDatabase(context: Context) :
         val now = System.currentTimeMillis()
         val currentId = current?.let(KtvStore::stableId)
         db.delete("order_media", null, null)
-        queue.take(200).forEachIndexed { position, song ->
+        val seenOrderIds = HashSet<String>()
+        var orderPos = 0
+        queue.take(200).forEach { song ->
             val stableId = KtvStore.stableId(song)
-            db.insertOrThrow(
+            if (!seenOrderIds.add(stableId)) return@forEach
+            db.insertWithOnConflict(
                 "order_media",
                 null,
                 ContentValues().apply {
-                    put("position", position)
+                    put("position", orderPos++)
                     put("stable_id", stableId)
                     put("song_json", song.toJson().toString())
                     put("is_current", if (stableId == currentId) 1 else 0)
                     put("playback_state", if (stableId == currentId) playbackState else "queued")
                     put("updated_at", now)
                 },
+                SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
         db.delete("sang_history", null, null)
         history.take(200).forEachIndexed { position, song ->
-            db.insertOrThrow(
+            db.insertWithOnConflict(
                 "sang_history",
                 null,
                 ContentValues().apply {
@@ -232,6 +246,7 @@ class KtvStateDatabase(context: Context) :
                     put("song_json", song.toJson().toString())
                     put("sang_at", now)
                 },
+                SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
     }

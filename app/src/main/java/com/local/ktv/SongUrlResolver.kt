@@ -4,6 +4,7 @@ import android.util.Log
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 歌曲取址的**原生兜底实现**。
@@ -40,6 +41,7 @@ object SongUrlResolver {
     private const val TIMEOUT_MS = 8_000
 
     private val DEFAULT_HOSTS = listOf(
+        "http://zk.ktv1.top:6677",
         "http://w.w345.my",
         "http://desktok.top",
         "http://mm.kk456.top",
@@ -49,8 +51,20 @@ object SongUrlResolver {
         "http://w345.my",
     )
 
+    private data class CachedToken(val token: String, val fetchedAtMs: Long)
+    private const val TOKEN_TTL_MS = 10 * 60 * 1000L
+    private val tokenCache = ConcurrentHashMap<String, CachedToken>()
+
     /** 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。 */
     private val hostOrder: MutableList<String> = Collections.synchronizedList(DEFAULT_HOSTS.toMutableList())
+
+    fun clearTokenCache() {
+        tokenCache.clear()
+        synchronized(hostOrder) {
+            hostOrder.clear()
+            hostOrder.addAll(DEFAULT_HOSTS)
+        }
+    }
 
     @Volatile private var fetch: ((String) -> String?)? = null
 
@@ -108,21 +122,31 @@ object SongUrlResolver {
         var lastDetail = "no-source"
 
         for ((index, host) in hosts.withIndex()) {
-            val token = runCatching { fetchToken(channel, host, mac) }.getOrElse {
+            val cached = tokenCache[host]?.takeIf { System.currentTimeMillis() - it.fetchedAtMs < TOKEN_TTL_MS }
+            var token = cached?.token ?: runCatching { fetchToken(channel, host, mac) }.getOrElse {
                 MiliLog.warn("NATIVE-SONG i.php 异常 源=$host ${it.javaClass.simpleName}: ${it.message}")
                 null
-            }
+            }?.also { tokenCache[host] = CachedToken(it, System.currentTimeMillis()) }
             if (token.isNullOrEmpty()) {
                 lastDetail = "token-fail"
                 demote(host)
                 continue
             }
-            val url = runCatching { fetchSongUrl(channel, host, mac, musicno, token, resolution, h265) }
+            var url = runCatching { fetchSongUrl(channel, host, mac, musicno, token!!, resolution, h265) }
                 .getOrElse {
                     MiliLog.warn("NATIVE-SONG do.php 异常 源=$host ${it.javaClass.simpleName}: ${it.message}")
                     null
                 }
-            if (!url.isNullOrEmpty()) {
+            // 若命中了缓存 token 但取址失败，清缓存并刷新 token 再试一次。
+            if (url.isNullOrEmpty() && cached != null) {
+                tokenCache.remove(host)
+                token = runCatching { fetchToken(channel, host, mac) }.getOrNull()
+                    ?.also { tokenCache[host] = CachedToken(it, System.currentTimeMillis()) }
+                if (!token.isNullOrEmpty()) {
+                    url = runCatching { fetchSongUrl(channel, host, mac, musicno, token, resolution, h265) }.getOrNull()
+                }
+            }
+            if (!url.isNullOrEmpty() && (url.startsWith("http://") || url.startsWith("https://"))) {
                 promote(host)
                 lastHost = host
                 val elapsed = System.currentTimeMillis() - startedAt
@@ -133,10 +157,8 @@ object SongUrlResolver {
                 )
                 return url
             }
-            lastDetail = when {
-                url.isNullOrEmpty() -> "no-url"
-                else -> "demo-or-mismatch"
-            }
+            lastDetail = if (url.isNullOrEmpty()) "no-url" else "invalid-scheme"
+            tokenCache.remove(host)
             demote(host)
         }
 
@@ -196,7 +218,10 @@ object SongUrlResolver {
         }
         val body = envelope.optString("body")
         if (body.isBlank()) return null
-        return runCatching { JSONObject(body) }.getOrElse {
+        // 兼容部分源站输出 PHP Deprecated/Warning 前缀，从首个 '{' 开始解析 JSON（同 ktv_api.js）。
+        val jsonStart = body.indexOf('{')
+        val cleanBody = if (jsonStart > 0) body.substring(jsonStart) else body
+        return runCatching { JSONObject(cleanBody) }.getOrElse {
             MiliLog.warn("NATIVE-SONG 响应非 JSON: ${body.take(120)}")
             null
         }

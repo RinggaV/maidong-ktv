@@ -96,33 +96,41 @@ class KtvJsBridge(context: Context) {
     var lastSongSourceHost: String = ""
         private set
 
-    /** 必须最终在主线程创建 WebView；可从任意线程调用。 */
+    /** 必须最终在主线程创建 WebView；先在后台读缓存脚本，再切主线程创建 WebView。 */
     fun init(callback: (Boolean) -> Unit) {
-        mainHandler.post {
+        Thread({
             if (destroyed) {
-                callback(false)
-                return@post
+                mainHandler.post { callback(false) }
+                return@Thread
             }
-            try {
-                val cached = File(appContext.filesDir, CACHE_FILE)
-                val cachedScript = cached.takeIf(::isValidScript)?.readText(Charsets.UTF_8)
-                loadedFromCache = cachedScript != null
-                createWebView(cachedScript ?: readAssetScript(), callback)
-                updateCache(cached)
-                // 看门狗：onPageFinished 一直不回调（WebView 静默失效）时给出**明确原因**。
-                // 否则远程日志里只会看到反复的「15s 未就绪」，不知道卡在哪一步。
-                mainHandler.postDelayed({
-                    if (!ready && !destroyed && !unavailable) {
-                        markUnavailable("初始化超时：onPageFinished 未回调或 KtvApi 未导出")
-                        callback(false)
-                    }
-                }, BRIDGE_INIT_TIMEOUT_MS)
-            } catch (error: Throwable) {
-                Log.e(TAG, "WebView init failed", error)
-                markUnavailable("WebView 初始化失败: ${error.javaClass.simpleName}: ${error.message}")
-                callback(false)
+            val cached = File(appContext.filesDir, CACHE_FILE)
+            val cachedScript = readValidScript(cached)
+            val script = cachedScript ?: runCatching { readAssetScript() }.getOrNull()
+            mainHandler.post {
+                if (destroyed || script == null) {
+                    if (script == null && !destroyed) markUnavailable("读取内置 JS 失败")
+                    callback(false)
+                    return@post
+                }
+                try {
+                    loadedFromCache = cachedScript != null
+                    createWebView(script, callback)
+                    updateCache(cached)
+                    // 看门狗：onPageFinished 一直不回调（WebView 静默失效）时给出**明确原因**。
+                    // 否则远程日志里只会看到反复的「15s 未就绪」，不知道卡在哪一步。
+                    mainHandler.postDelayed({
+                        if (!ready && !destroyed && !unavailable) {
+                            markUnavailable("初始化超时：onPageFinished 未回调或 KtvApi 未导出")
+                            callback(false)
+                        }
+                    }, BRIDGE_INIT_TIMEOUT_MS)
+                } catch (error: Throwable) {
+                    Log.e(TAG, "WebView init failed", error)
+                    markUnavailable("WebView 初始化失败: ${error.javaClass.simpleName}: ${error.message}")
+                    callback(false)
+                }
             }
-        }
+        }, "ktv-js-init").also { it.isDaemon = true; it.start() }
     }
 
     private fun createWebView(script: String, callback: (Boolean) -> Unit) {
@@ -144,15 +152,28 @@ class KtvJsBridge(context: Context) {
                     handler: SslErrorHandler?,
                     error: SslError?,
                 ) {
-                    val host = runCatching { Uri.parse(view?.url)?.host }.getOrNull()
+                    if (handler == null) return
+                    val targetUrl = error?.url?.takeIf { it.isNotBlank() } ?: view?.url
+                    val host = runCatching { Uri.parse(targetUrl)?.host }.getOrNull()
                     val onlyUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
-                    if (onlyUntrusted && host != null && TlsCompat.isHostTrustedByOurStore(host)) {
-                        Log.w(TAG, "legacy TLS: $host 已用增强信任库复核通过，放行 WebView")
-                        handler?.proceed()
-                    } else {
+                    if (!onlyUntrusted || host.isNullOrBlank()) {
                         Log.e(TAG, "SSL error NOT overridden: host=$host primary=${error?.primaryError}")
-                        handler?.cancel()
+                        handler.cancel()
+                        return
                     }
+                    // 必须在后台线程校验（主线程调用 HttpsURLConnection 会抛 NetworkOnMainThreadException）。
+                    Thread({
+                        val trusted = TlsCompat.isHostTrustedByOurStore(host)
+                        mainHandler.post {
+                            if (trusted && !destroyed) {
+                                Log.w(TAG, "legacy TLS: $host 已用增强信任库复核通过，放行 WebView")
+                                handler.proceed()
+                            } else {
+                                Log.e(TAG, "SSL error NOT overridden: host=$host primary=${error?.primaryError}")
+                                handler.cancel()
+                            }
+                        }
+                    }, "ktv-ssl-verify").also { it.isDaemon = true; it.start() }
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
@@ -258,7 +279,8 @@ class KtvJsBridge(context: Context) {
                 android.onUrl(requestId, url || '');
               }
               var timer = setTimeout(function() { finish(''); }, $JS_REQUEST_TIMEOUT_MS);
-              Promise.resolve().then(async function() {
+              // 必须使用 ES5 语法（Android 4.4–6.x WebView 不支持 async/await，否则抛 SyntaxError 并卡死 185s）。
+              Promise.resolve().then(function() {
                 if (!window.api) {
                   // 歌曲源按 device 识别:随机/每次更换的 device 会被判"异常行为"。
                   // 使用本机当前网卡 mac + 抓包注册的 sn(会话内保持稳定),并保持版本号一致。
@@ -283,7 +305,8 @@ class KtvJsBridge(context: Context) {
                     throw error;
                   });
                 }
-                await window._apiInitPromise;
+                return window._apiInitPromise;
+              }).then(function() {
                 return window.api.getSongUrl(
                   ${JSONObject.quote(musicNo)}, ${JSONObject.quote(resolution)}, ${if (h265) "true" else "false"}
                 );
@@ -308,13 +331,12 @@ class KtvJsBridge(context: Context) {
     private fun readAssetScript(): String =
         appContext.assets.open(JS_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
-    private fun isValidScript(file: File): Boolean =
+    private fun readValidScript(file: File): String? =
         runCatching {
-            file.isFile && file.length() in 1_001..500_000 &&
-                file.readText(Charsets.UTF_8).let {
-                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9")
-                }
-        }.getOrDefault(false)
+            if (!file.isFile || file.length() !in 1_001..500_000) return@runCatching null
+            val text = file.readText(Charsets.UTF_8)
+            if (text.contains("KtvApi") && text.contains("KTV_BRIDGE_API: 9")) text else null
+        }.getOrNull()
 
     /** 下载成功后原子替换缓存；新脚本在下次启动时生效。 */
     private fun updateCache(cacheFile: File) {
@@ -386,6 +408,46 @@ class KtvJsBridge(context: Context) {
                   android.log('WEBVIEW ua=' + navigator.userAgent +
                     ' asyncFunction=' + es + ' promise=' + (typeof Promise));
                 } catch(e) {}
+              } catch(e) {}
+              try {
+                if (typeof Promise === 'undefined') {
+                  window.Promise = function(executor) {
+                    var self = this;
+                    self._state = 0; self._val = undefined; self._cbs = [];
+                    function finish(st, v) {
+                      if (self._state !== 0) return;
+                      if (st === 1 && v && typeof v.then === 'function') {
+                        v.then(function(x){ finish(1, x); }, function(e){ finish(2, e); });
+                        return;
+                      }
+                      self._state = st; self._val = v;
+                      setTimeout(function() {
+                        var list = self._cbs; self._cbs = [];
+                        for (var i = 0; i < list.length; i++) list[i]();
+                      }, 0);
+                    }
+                    try { executor(function(v){ finish(1, v); }, function(e){ finish(2, e); }); }
+                    catch(err) { finish(2, err); }
+                  };
+                  window.Promise.prototype.then = function(onOk, onErr) {
+                    var self = this;
+                    return new window.Promise(function(res, rej) {
+                      function run() {
+                        try {
+                          var fn = self._state === 1 ? onOk : onErr;
+                          if (typeof fn === 'function') res(fn(self._val));
+                          else if (self._state === 1) res(self._val);
+                          else rej(self._val);
+                        } catch(err) { rej(err); }
+                      }
+                      if (self._state === 0) self._cbs.push(run);
+                      else setTimeout(run, 0);
+                    });
+                  };
+                  window.Promise.prototype['catch'] = function(onErr) { return this.then(null, onErr); };
+                  window.Promise.resolve = function(v) { return new window.Promise(function(res){ res(v); }); };
+                  window.Promise.reject = function(e) { return new window.Promise(function(_, rej){ rej(e); }); };
+                }
               } catch(e) {}
               try {
                 var orig = console.log;
@@ -517,42 +579,44 @@ class KtvJsBridge(context: Context) {
 
         /** 裸 Socket 通道:只发 Host + JS 指定的请求头,不再补任何默认头(UA/Connection/Accept-Encoding)。 */
         private fun rawRequest(method: String, url: String, body: String?, headersJson: String, timeoutMs: Int): String {
+            var plainSocket: Socket? = null
             var socket: Socket? = null
             return try {
                 require(url.startsWith("http://") || url.startsWith("https://")) { "Unsupported URL" }
                 val isHttps = url.startsWith("https://")
                 val uri = URL(url).toURI()
+                val host = uri.host ?: error("Missing host")
                 val port = if (uri.port > 0) uri.port else if (isHttps) 443 else 80
-                val connectTimeout = timeoutMs.coerceIn(1_000, 30_000)
+                val clampedTimeout = timeoutMs.coerceIn(1_000, 30_000)
                 socket = if (isHttps) {
-                    // 用 TlsCompat 的工厂（系统信任 ∪ 内置根证书）：裸 socket 走的是
-                    // SSLSocketFactory.getDefault()，不受 HttpsURLConnection 的默认工厂影响，
-                    // network_security_config 也管不到它 —— 老设备上会因缺 ISRG 新根握手失败。
-                    //
-                    // ⚠️ 必须用「先连接、再包装」的写法：`createSocket()`（无主机参数）拿到的
-                    // SSLSocket **不会带上主机名**，SNI 与证书主机名校验都会受影响（共享 CDN /
-                    // 反代多证书时直接握手失败）。`createSocket(plain, host, port, true)` 既补上
-                    // 主机名，又保住了上面显式设置的连接超时。
-                    val plain = Socket().apply {
-                        connect(java.net.InetSocketAddress(uri.host, port), connectTimeout)
+                    val plain = Socket()
+                    plainSocket = plain
+                    plain.soTimeout = clampedTimeout
+                    plain.connect(java.net.InetSocketAddress(host, port), clampedTimeout)
+                    val ssl = TlsCompat.sslSocketFactory()
+                        .createSocket(plain, host, port, true) as SSLSocket
+                    ssl.soTimeout = clampedTimeout
+                    ssl.startHandshake()
+                    if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
+                        ssl.close()
+                        throw javax.net.ssl.SSLPeerUnverifiedException("Hostname verification failed for $host")
                     }
-                    (TlsCompat.sslSocketFactory()
-                        .createSocket(plain, uri.host, port, true) as SSLSocket).apply {
-                        startHandshake()
-                    }
+                    ssl
                 } else {
-                    // ⚠️ 必须显式给连接超时：原写法 `Socket(host, port)` 的连接阶段**不受**
-                    // soTimeout 约束，遇到路由黑洞会按系统 TCP 超时(约 2 分钟)干等，
-                    // 多个源叠加会把 JS 的 3 分钟预算耗光，表现为「无法生成下载地址」。
                     Socket().apply {
-                        connect(java.net.InetSocketAddress(uri.host, port), connectTimeout)
+                        plainSocket = this
+                        soTimeout = clampedTimeout
+                        connect(java.net.InetSocketAddress(host, port), clampedTimeout)
                     }
                 }
-                socket.soTimeout = timeoutMs.coerceIn(1_000, 30_000)
-                val path = if (uri.rawQuery != null) "${uri.rawPath}?${uri.rawQuery}" else uri.rawPath
+                socket.soTimeout = clampedTimeout
+                val rawPath = uri.rawPath.orEmpty().ifEmpty { "/" }
+                val path = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
+                val defaultPort = if (isHttps) 443 else 80
+                val hostHeader = if (port != defaultPort) "$host:$port" else host
                 val requestText = StringBuilder()
                 requestText.append("$method $path HTTP/1.1\r\n")
-                requestText.append("Host: ${uri.host}\r\n")
+                requestText.append("Host: $hostHeader\r\n")
                 val headers = JSONObject(headersJson.ifBlank { "{}" })
                 headers.keys().forEach { name -> requestText.append("$name: ${headers.optString(name)}\r\n") }
                 val bodyBytes = body?.toByteArray(Charsets.UTF_8)
@@ -576,31 +640,33 @@ class KtvJsBridge(context: Context) {
                         val name = line.substring(0, idx).trim().lowercase(Locale.ROOT)
                         val value = line.substring(idx + 1).trim()
                         if (name == "content-length") contentLength = value.toLongOrNull() ?: -1L
-                        if (name == "transfer-encoding" && value.contains("chunked")) chunked = true
+                        if (name == "transfer-encoding" && value.contains("chunked", ignoreCase = true)) chunked = true
                     }
                 }
                 val responseBody = when {
                     chunked -> readChunkedBody(input)
                     contentLength >= 0 -> String(readExact(input, contentLength), Charsets.UTF_8)
-                    else -> input.readBytes().toString(Charsets.UTF_8)
+                    else -> String(readBounded(input, MAX_RESPONSE_BYTES.toLong()), Charsets.UTF_8)
                 }
                 JSONObject().put("status", status).put("body", responseBody).toString()
             } catch (error: Throwable) {
                 Log.w(TAG, "raw request failed: ${error.message}")
-                // 裸 Socket 失败原因以前只在 logcat：点歌失败时远程日志里什么都看不到。
                 MiliLog.warn(
                     "RAW-ERR $method ${runCatching { java.net.URI(url).host }.getOrNull() ?: url} " +
                         "${error.javaClass.simpleName}: ${error.message}",
                 )
                 JSONObject().put("status", 0).put("body", "").put("error", error.message.orEmpty()).toString()
             } finally {
-                try { socket?.close() } catch (ignored: Exception) {}
+                try { socket?.close() } catch (_: Exception) {}
+                if (plainSocket !== socket) {
+                    try { plainSocket?.close() } catch (_: Exception) {}
+                }
             }
         }
 
         private fun readAsciiLine(input: InputStream): String? {
             val sb = StringBuilder()
-            while (true) {
+            while (sb.length < 16_384) {
                 val b = input.read()
                 if (b < 0) return if (sb.isEmpty()) null else sb.toString()
                 if (b == '\n'.code) {
@@ -609,10 +675,26 @@ class KtvJsBridge(context: Context) {
                 }
                 sb.append(b.toChar())
             }
+            return sb.toString()
+        }
+
+        private fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (total < maxBytes) {
+                val toRead = minOf(buf.size.toLong(), maxBytes - total).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+            return out.toByteArray()
         }
 
         private fun readExact(input: InputStream, length: Long): ByteArray {
-            val result = ByteArray(length.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            val clamped = length.coerceIn(0L, MAX_RESPONSE_BYTES.toLong()).toInt()
+            val result = ByteArray(clamped)
             var off = 0
             while (off < result.size) {
                 val n = input.read(result, off, result.size - off)
@@ -624,11 +706,15 @@ class KtvJsBridge(context: Context) {
 
         private fun readChunkedBody(input: InputStream): String {
             val out = ByteArrayOutputStream()
-            while (true) {
+            var total = 0L
+            while (total < MAX_RESPONSE_BYTES) {
                 val sizeLine = readAsciiLine(input) ?: break
                 val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: 0
                 if (size <= 0) break
-                out.write(readExact(input, size.toLong()))
+                val allowed = minOf(size.toLong(), MAX_RESPONSE_BYTES - total)
+                val chunk = readExact(input, allowed)
+                out.write(chunk)
+                total += chunk.size
                 readAsciiLine(input) // 吃掉 chunk 尾部 CRLF
             }
             // ByteArrayOutputStream.toString(Charset) 是 API 33+；低版本用 String(bytes, charset)。

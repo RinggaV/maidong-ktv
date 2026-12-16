@@ -53,6 +53,7 @@ class KtvStore {
     /** 各频段增益(dB)，逗号分隔；不同设备频段数可能不同，加载后会按实际频段数对齐。 */
     @JvmField var eqLevels = ""
     @JvmField var eqGlobalMix = false
+    @JvmField var defaultsMigratedV125 = false
     @JvmField val orderQueue = mutableListOf<Song>()
     @JvmField val sangHistory = mutableListOf<Song>()
     @JvmField val scoreHistory = mutableListOf<String>()
@@ -106,8 +107,15 @@ class KtvStore {
             eqPreset = root.optString("eqPreset", "自定义")
             eqLevels = root.optString("eqLevels", "")
             eqGlobalMix = root.optBoolean("eqGlobalMix", false)
+            defaultsMigratedV125 = root.optBoolean("defaultsMigratedV125", false)
             readSongs(root.optJSONArray("orderQueue"), orderQueue)
             readSongs(root.optJSONArray("sangHistory"), sangHistory)
+            scoreHistory.clear()
+            broadcastHistory.clear()
+            favoriteIds.clear()
+            hiddenSongIds.clear()
+            playlists.clear()
+            playlistSongs.clear()
             root.optJSONArray("scoreHistory").copyStringsTo(scoreHistory)
             root.optJSONArray("broadcastHistory").copyStringsTo(broadcastHistory)
             root.optJSONArray("favoriteIds").copyStringsTo(favoriteIds)
@@ -123,19 +131,27 @@ class KtvStore {
                     }
                 }
             }
+            // 默认值一次性迁移(v1.2.5+):仅对尚未迁过的老配置文件执行一次，
+            // 避免覆盖用户在设置页主动修改的伴唱/自动全屏=0/点播伴唱配置。
+            if (!defaultsMigratedV125) {
+                if (!originalVocal) originalVocal = true
+                if (autoFullscreenSeconds == 0) autoFullscreenSeconds = 30
+                if (!orderedSongOriginal) orderedSongOriginal = true
+                defaultsMigratedV125 = true
+            }
         }
-        // 默认值迁移(v1.2.5+):原唱默认 伴唱→原唱、自动全屏 0→30 秒、点播歌曲原伴唱 伴唱→原唱。
-        // 仅当旧数据仍是旧默认值时升级为新默认;已在设置里手动改过的值不受影响。
-        if (!originalVocal) originalVocal = true
-        if (autoFullscreenSeconds == 0) autoFullscreenSeconds = 30
-        if (!orderedSongOriginal) orderedSongOriginal = true
+        if (!file.exists()) {
+            defaultsMigratedV125 = true
+        }
         ensureDefaultPlaylists()
     }
 
     fun save() {
-        writeSnapshot(snapshotJson())
+        val snapshot = snapshotJson()
+        if (snapshot.isNotEmpty()) writeSnapshot(snapshot)
     }
 
+    @Synchronized
     fun snapshotJson(): String = runCatching {
             val root = JSONObject().apply {
                 put("loopOne", loopOne)
@@ -178,24 +194,31 @@ class KtvStore {
                 put("eqPreset", eqPreset)
                 put("eqLevels", eqLevels)
                 put("eqGlobalMix", eqGlobalMix)
-                put("orderQueue", writeSongs(orderQueue))
-                put("sangHistory", writeSongs(sangHistory))
-                put("scoreHistory", JSONArray(scoreHistory.take(100)))
-                put("broadcastHistory", JSONArray(broadcastHistory.take(100)))
+                put("defaultsMigratedV125", true)
+                put("orderQueue", writeSongs(orderQueue.toList()))
+                put("sangHistory", writeSongs(sangHistory.toList()))
+                put("scoreHistory", JSONArray(scoreHistory.toList().take(100)))
+                put("broadcastHistory", JSONArray(broadcastHistory.toList().take(100)))
                 put("favoriteIds", JSONArray(favoriteIds.toList()))
                 put("hiddenSongIds", JSONArray(hiddenSongIds.toList()))
-                put("playlists", JSONArray(playlists))
+                put("playlists", JSONArray(playlists.toList()))
                 put("playlistSongs", JSONObject().apply {
-                    playlistSongs.forEach { (name, ids) -> put(name, JSONArray(ids.toList())) }
+                    playlistSongs.entries.toList().forEach { (name, ids) -> put(name, JSONArray(ids.toList())) }
                 })
             }
             root.toString(2)
-        }.getOrDefault("{}")
+        }.getOrDefault("")
 
     fun writeSnapshot(snapshot: String) {
+        if (snapshot.isBlank() || snapshot == "{}") return
         runCatching {
             file.parentFile?.mkdirs()
-            file.writeText(snapshot)
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(snapshot)
+            if (!tmp.renameTo(file)) {
+                file.writeText(snapshot)
+                tmp.delete()
+            }
         }
     }
 

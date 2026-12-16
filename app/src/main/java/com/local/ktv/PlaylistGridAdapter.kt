@@ -2,6 +2,8 @@ package com.local.ktv
 
 import android.content.Context
 import android.graphics.Color
+import android.util.SparseArray
+import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -22,72 +24,118 @@ class PlaylistGridAdapter(
     private val onPlaylistClick: (Array<String?>) -> Unit,
 ) : BaseAdapter() {
     private val density = context.resources.displayMetrics.density
+    private val drawableCache = SparseArray<Drawable>()
+
+    private class TileHolder(
+        val root: FrameLayout,
+        val cover: ImageView,
+        val label: TextView,
+    ) {
+        var boundPlaylist: Array<String?>? = null
+        var boundIconRes: Int = 0
+    }
+
+    private class RowHolder(
+        val root: LinearLayout,
+        val tiles: Array<TileHolder>,
+    )
 
     override fun getCount(): Int = ceil(playlists.size / COLUMN_COUNT.toDouble()).toInt()
     override fun getItem(position: Int): Any = position
     override fun getItemId(position: Int): Long = position.toLong()
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-        val row = (convertView as? LinearLayout) ?: LinearLayout(context).apply {
+        val holder = (convertView?.tag as? RowHolder) ?: createRowHolder()
+        for (column in 0 until COLUMN_COUNT) {
+            val tile = holder.tiles[column]
+            val playlist = playlists.getOrNull(position * COLUMN_COUNT + column)
+            if (playlist == null) {
+                tile.boundPlaylist = null
+                tile.root.visibility = View.INVISIBLE
+                tile.root.isFocusable = false
+                tile.root.isClickable = false
+            } else {
+                tile.boundPlaylist = playlist
+                tile.root.visibility = View.VISIBLE
+                tile.root.isFocusable = true
+                tile.root.isClickable = true
+                val name = playlist.getOrNull(1).orEmpty()
+                tile.label.text = name
+                tile.root.setAccessibleFocus(
+                    "focus:playlist:${playlist.getOrNull(0) ?: name}",
+                    "歌单，$name",
+                )
+                val targetRes = if (coverImageRes == R.drawable.ic_default_playlist_avatar) {
+                    iconRes(name)
+                } else {
+                    coverImageRes
+                }
+                if (tile.boundIconRes != targetRes) {
+                    tile.boundIconRes = targetRes
+                    if (coverImageRes == R.drawable.ic_default_playlist_avatar) {
+                        tile.cover.setImageDrawable(cachedDrawable(targetRes))
+                        tile.cover.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    } else {
+                        tile.cover.setImageResource(targetRes)
+                        tile.cover.scaleType = ImageView.ScaleType.CENTER_CROP
+                    }
+                }
+            }
+        }
+        return holder.root
+    }
+
+    private fun cachedDrawable(resId: Int): Drawable? {
+        drawableCache.get(resId)?.let { return it }
+        return AppCompatResources.getDrawable(context, resId)?.also { drawableCache.put(resId, it) }
+    }
+
+    private fun createRowHolder(): RowHolder {
+        val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        row.removeAllViews()
-        repeat(COLUMN_COUNT) { column ->
-            val playlist = playlists.getOrNull(position * COLUMN_COUNT + column)
+        val tiles = Array(COLUMN_COUNT) {
+            val cover = ImageView(context).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                // 用 imageAlpha 替代 View.alpha，避免 Android 4.4/5.x 触发整图离屏图层合成。
+                imageAlpha = 230
+            }
+            val label = TextView(context).apply {
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxLines = 2
+                setBackgroundResource(R.drawable.ott_bg_playlist_name)
+                setPadding(dp(4), 0, dp(4), 0)
+            }
+            val root = FrameLayout(context).apply {
+                setBackgroundResource(R.drawable.ott_bg_rank_item_not_selected)
+                isClickable = true
+                isFocusable = true
+                addView(cover, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(82), Gravity.TOP))
+                addView(label, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34), Gravity.BOTTOM))
+                setOnTouchListener { view, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.86f).setDuration(70L).start()
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
+                    }
+                    false
+                }
+                TvFocusStyler.install(this)
+            }
+            val tile = TileHolder(root, cover, label)
+            root.setOnClickListener { tile.boundPlaylist?.let(onPlaylistClick) }
             row.addView(
-                playlist?.let(::createTile) ?: View(context),
+                root,
                 LinearLayout.LayoutParams(0, dp(116), 1f).apply {
                     setMargins(dp(3), dp(3), dp(3), dp(3))
                 },
             )
+            tile
         }
-        return row
-    }
-
-    private fun createTile(playlist: Array<String?>): View = FrameLayout(context).apply {
-        setBackgroundResource(R.drawable.ott_bg_rank_item_not_selected)
-        isClickable = true
-        isFocusable = true
-        val name = playlist.getOrNull(1).orEmpty()
-        setAccessibleFocus(
-            "focus:playlist:${playlist.getOrNull(0) ?: name}",
-            "歌单，$name",
-        )
-
-        addView(ImageView(context).apply {
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            if (coverImageRes == R.drawable.ic_default_playlist_avatar) {
-                // 关键词主题图标: 不同分类一眼可辨, 未命中关键词仍回退默认封面。
-                setImageDrawable(AppCompatResources.getDrawable(context, iconRes(name)))
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-            } else {
-                setImageResource(coverImageRes)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-            }
-            alpha = 0.9f
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(82), Gravity.TOP))
-
-        addView(TextView(context).apply {
-            text = playlist.getOrNull(1).orEmpty()
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            maxLines = 2
-            setBackgroundResource(R.drawable.ott_bg_playlist_name)
-            setPadding(dp(4), 0, dp(4), 0)
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34), Gravity.BOTTOM))
-
-        setOnTouchListener { view, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.86f).setDuration(70L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
-        setOnClickListener { onPlaylistClick(playlist) }
-        TvFocusStyler.install(this)
+        return RowHolder(row, tiles).also { row.tag = it }
     }
 
     private fun dp(value: Int): Int = (value * density + 0.5f).toInt()

@@ -83,6 +83,7 @@ object KtvNetworkMonitor {
         watcher = null
         manager = null
         appContext = null
+        mainHandler.removeCallbacksAndMessages(null)
         Log.i(TAG, "monitor stopped")
     }
 
@@ -136,7 +137,9 @@ object KtvNetworkMonitor {
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    publish(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET), onChange)
+                    // 双网卡（Wi-Fi + 有线）时单条网络变化不代表整体离线，以系统当前综合判定为准。
+                    val nowOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) || currentOnline(cm)
+                    publish(nowOnline, onChange)
                 }
             }
 

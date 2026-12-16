@@ -22,29 +22,38 @@ class SongLibrary {
 
     fun scanLocal(): List<Song> {
         ensureDirs()
-        localSongs.clear()
-        scanDir(rootDir)
-        scanDir(importDir)
+        val found = mutableListOf<Song>()
+        val visited = HashSet<String>()
+        scanDir(rootDir, found, visited, 0)
+        scanDir(importDir, found, visited, 0)
         File("/storage").listFiles().orEmpty()
             .filterNot { it.name == "emulated" || it.name == "self" }
             .forEach { root ->
                 listOf(File(root, "KTV"), File(root, "songs"))
                     .filter(File::exists)
-                    .forEach(::scanDir)
+                    .forEach { scanDir(it, found, visited, 0) }
             }
-        localSongs.sortBy { it.title.orEmpty().lowercase(Locale.ROOT) }
-        return localSongs.toList()
+        found.sortBy { it.title.orEmpty().lowercase(Locale.ROOT) }
+        synchronized(localSongs) {
+            localSongs.clear()
+            localSongs.addAll(found)
+            return localSongs.toList()
+        }
     }
 
     fun loadCachedRemote(): List<Song> {
-        remoteSongs.clear()
+        val loaded = mutableListOf<Song>()
         runCatching {
             if (indexFile.exists()) {
                 val array = JSONArray(indexFile.readText())
-                repeat(array.length()) { remoteSongs += Song.remote(array.getJSONObject(it)) }
+                repeat(array.length()) { loaded += Song.remote(array.getJSONObject(it)) }
             }
         }
-        return remoteSongs.toList()
+        synchronized(remoteSongs) {
+            remoteSongs.clear()
+            remoteSongs.addAll(loaded)
+            return remoteSongs.toList()
+        }
     }
 
     fun saveRemote(array: JSONArray) {
@@ -54,11 +63,15 @@ class SongLibrary {
     }
 
     fun clearRemoteCache(): Boolean {
-        remoteSongs.clear()
+        synchronized(remoteSongs) { remoteSongs.clear() }
         return indexFile.exists() && indexFile.delete()
     }
 
-    fun allSongs(): List<Song> = localSongs + remoteSongs
+    fun allSongs(): List<Song> {
+        val local = synchronized(localSongs) { localSongs.toList() }
+        val remote = synchronized(remoteSongs) { remoteSongs.toList() }
+        return local + remote
+    }
 
     fun categories(): List<String> = linkedSetOf("全部").apply {
         allSongs().forEach { add(it.category?.takeIf(String::isNotEmpty) ?: "其他") }
@@ -82,17 +95,26 @@ class SongLibrary {
         return File(rootDir, clean + extension)
     }
 
-    private fun scanDir(dir: File) {
+    private fun scanDir(dir: File, out: MutableList<Song>, visited: MutableSet<String>, depth: Int) {
+        if (depth > MAX_SCAN_DEPTH) return
+        val canonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        if (!visited.add(canonical)) return
         dir.listFiles().orEmpty().forEach { file ->
             when {
-                file.isDirectory -> scanDir(file)
-                isMedia(file.name) -> localSongs += Song.local(file.absolutePath, file.name)
+                file.isDirectory -> scanDir(file, out, visited, depth + 1)
+                isMedia(file.name) -> out += Song.local(file.absolutePath, file.name)
             }
         }
     }
 
     private fun isMedia(name: String): Boolean {
-        val lower = name.lowercase(Locale.ROOT)
-        return listOf(".mp4", ".mkv", ".avi", ".mp3", ".flac", ".wav").any(lower::endsWith)
+        val dot = name.lastIndexOf('.')
+        if (dot < 0 || dot >= name.length - 1) return false
+        return name.substring(dot).lowercase(Locale.ROOT) in MEDIA_EXTENSIONS
+    }
+
+    private companion object {
+        const val MAX_SCAN_DEPTH = 6
+        val MEDIA_EXTENSIONS = setOf(".mp4", ".mkv", ".avi", ".ts", ".mp3", ".flac", ".wav")
     }
 }

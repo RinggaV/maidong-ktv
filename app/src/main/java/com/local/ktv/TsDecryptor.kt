@@ -21,7 +21,6 @@ object TsDecryptor {
         if (file == null || !file.exists() || file.length() < HEADER_SIZE) return false
         return runCatching {
             RandomAccessFile(file, "r").use { input ->
-                if (input.readUnsignedByte() != 0x47) return@use true
                 val signature = ByteArray(12)
                 input.seek(500)
                 input.readFully(signature)

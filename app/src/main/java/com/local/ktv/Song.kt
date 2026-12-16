@@ -72,6 +72,40 @@ class Song {
 
     fun displayTitle(): String = "${title.orEmpty()}  -  ${singer.orEmpty()}"
 
+    /** 轻量浅拷贝（避免 persistRuntimeState 在主线程对数百首曲目做 JSON 序列化+反序列化）。 */
+    fun shallowCopy(): Song = Song().also { copy ->
+        copy.id = id
+        copy.title = title
+        copy.singer = singer
+        copy.category = category
+        copy.language = language
+        copy.pinyin = pinyin
+        copy.album = album
+        copy.path = path
+        copy.downloadUrl = downloadUrl
+        copy.videoUrl = videoUrl
+        copy.originalUrl = originalUrl
+        copy.accompanyUrl = accompanyUrl
+        copy.lyricUrl = lyricUrl
+        copy.originalPath = originalPath
+        copy.accompanyPath = accompanyPath
+        copy.lyricPath = lyricPath
+        copy.remote = remote
+        copy.playCount = playCount
+        copy.dbId = dbId
+        copy.pinyinFull = pinyinFull
+        copy.filename = filename
+        copy.dbPath = dbPath
+        copy.accomp = accomp
+        copy.hotScore = hotScore
+        copy.localHotScore = localHotScore
+        copy.recScore = recScore
+        copy.singerNames = singerNames
+        copy.pOrigin = pOrigin
+        copy.pAccomp = pAccomp
+        copy.oModeChannels = oModeChannels
+    }
+
     fun hasLocalFile(): Boolean = path?.takeIf(String::isNotEmpty)?.let(::File)?.let { file ->
         SongFileValidator.inspect(file, SongFileValidator.requiresTransportStream(file)).valid
     } == true
